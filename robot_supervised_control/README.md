@@ -15,7 +15,7 @@ implementations — KUKA KR210 ([`../kuka/`](../kuka/)) and Yaskawa GP110
 ([`../yaskawa/`](../yaskawa/)) — into a reusable, configuration-driven
 platform.
 
-![S7-1500T ↔ ROS2 ↔ Isaac Sim Architecture and latency budget](https://raw.githubusercontent.com/Nebras4u/isaac-plc-digital-twin/tree/main/robot_supervised_control/docs/images/vendor_neutral_ai_multi_robot_overview_v2.png)
+![S7-1500T ↔ ROS2 ↔ Isaac Sim Architecture and latency budget](https://raw.githubusercontent.com/Nebras4u/isaac-plc-digital-twin/main/robot_supervised_control/docs/images/vendor_neutral_ai_multi_robot_overview_v2.png)
 
 ## Safety Notice
 
