@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<robot name="robot_6dof" xmlns:xacro="http://ros.org">
+  <link name="base_link"/>
+  <link name="link_1"/><link name="link_2"/><link name="link_3"/>
+  <link name="link_4"/><link name="link_5"/><link name="link_6"/>
+
+  <joint name="joint_a1" type="revolute"><parent link="base_link"/><child link="link_1"/><axis xyz="0 0 1"/><limit lower="-3.228" upper="3.228" effort="1000" velocity="2.0"/></joint>
+  <joint name="joint_a2" type="revolute"><parent link="link_1"/><child link="link_2"/><axis xyz="0 1 0"/><limit lower="-2.705" upper="0.610" effort="1000" velocity="2.0"/></joint>
+  <joint name="joint_a3" type="revolute"><parent link="link_2"/><child link="link_3"/><axis xyz="0 1 0"/><limit lower="-2.094" upper="2.792" effort="1000" velocity="2.1"/></joint>
+  <joint name="joint_a4" type="revolute"><parent link="link_3"/><child link="link_4"/><axis xyz="1 0 0"/><limit lower="-6.108" upper="6.108" effort="1000" velocity="3.1"/></joint>
+  <joint name="joint_a5" type="revolute"><parent link="link_4"/><child link="link_5"/><axis xyz="0 1 0"/><limit lower="-2.181" upper="2.181" effort="1000" velocity="3.0"/></joint>
+  <joint name="joint_a6" type="revolute"><parent link="link_5"/><child link="link_6"/><axis xyz="1 0 0"/><limit lower="-6.108" upper="6.108" effort="1000" velocity="3.8"/></joint>
+
+  <xacro:include filename="$(find robot_supervised_control)/config/robot_6dof_hw.xacro"/>
+</robot>

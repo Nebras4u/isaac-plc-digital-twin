@@ -1,0 +1,39 @@
+controller_manager:
+  ros__parameters:
+    update_rate: 50  # 50 Hz = 20 ms (مطابق تماماً لـ OB30 و period_s)
+
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+
+    robot_arm_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+
+    safety_enable_controller:
+      type: forward_command_controller/ForwardCommandController
+
+robot_arm_controller:
+  ros__parameters:
+    joints:
+      - joint_a1
+      - joint_a2
+      - joint_a3
+      - joint_a4
+      - joint_a5
+      - joint_a6
+    tool_offset_x_m: 0.195
+    max_velocity_rad_s: [0.75, 0.75, 0.70, 0.85, 0.85, 0.90]
+    max_acceleration_rad_s2: [1.10, 0.95, 0.75, 1.20, 1.20, 1.20]
+    max_jerk_rad_s3: [2.5, 2.0, 1.4, 2.5, 2.5, 2.5]
+    joint_min_deg: [-185.0, -155.0, -120.0, -350.0, -125.0, -350.0]
+    joint_max_deg: [185.0, 35.0, 160.0, 350.0, 125.0, 350.0]
+    command_interfaces:
+      - position
+    state_interfaces:
+      - position
+      - velocity
+
+safety_enable_controller:
+  ros__parameters:
+    interface_name: axis_enable
+    joints:
+      - safety

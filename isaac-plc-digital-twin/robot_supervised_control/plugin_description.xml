@@ -1,0 +1,12 @@
+<library path="robot_supervised_control">
+  <class name="robot_supervised_control/RobotSupervisorSystem"
+         type="robot_supervised_control::RobotSupervisorSystem"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>ROS 2 proposes; PLC supervises. All safety decisions from PLC.</description>
+  </class>
+  <class name="robot_supervised_control/RobotCartesianRtController"
+         type="robot_supervised_control::RobotCartesianRtController"
+         base_class_type="controller_interface::ControllerInterface">
+    <description>Real-time Cartesian controller using OPW analytical IK and Ruckig jerk-limited OTG.</description>
+  </class>
+</library>

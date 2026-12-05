@@ -1,0 +1,17 @@
+<?xml version="1.0" ?>
+<robot name="kuka_kr210_with_gripper" xmlns:xacro="http://ros.org">
+
+  <!-- تعريف ثابت التحويل من درجات إلى راديان المطلوب في ملف كوكا -->
+  <xacro:property name="deg" value="${pi / 180.0}"/>
+
+  <!-- 1. تضمين ماكرو ذراع كوكا KR210 -->
+  <xacro:include filename="/workspace/kuka_kr210/urdf/kr210l150_macro.xacro"/>
+  <xacro:kuka_kr210l150 prefix=""/>
+
+  <!-- 2. تضمين ماكرو أداة الشفط -->
+  <xacro:include filename="/workspace/suction_gripper.xacro"/>
+  <xacro:suction_gripper parent="tool0" prefix="">
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </xacro:suction_gripper>
+
+</robot>

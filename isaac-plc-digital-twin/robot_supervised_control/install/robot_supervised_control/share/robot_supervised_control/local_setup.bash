@@ -1,0 +1,1 @@
+/workspace/robot_supervised_control/build/robot_supervised_control/ament_cmake_environment_hooks/local_setup.bash

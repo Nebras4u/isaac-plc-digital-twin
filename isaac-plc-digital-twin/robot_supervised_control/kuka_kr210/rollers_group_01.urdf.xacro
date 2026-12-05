@@ -1,0 +1,123 @@
+<?xml version="1.0"?>
+<robot name="rollers_group_01" xmlns:xacro="http://ros.org">
+
+  <!-- ================= المتغيرات العامة ================= -->
+  <xacro:property name="roller_mass" value="100.0"/>
+  <xacro:property name="roller_radius" value="0.10"/>
+  <xacro:property name="roller_length" value="1.985"/>
+  <xacro:property name="target_vel_rad" value="3.14159"/>
+  <xacro:property name="max_effort" value="10000000.0"/>
+
+  <!-- حساب عزم القصور الذاتي لاسطوانة بوزن 100 كغ -->
+  <xacro:property name="ixx_val" value="${(1.0/12.0) * roller_mass * (3*roller_radius*roller_radius + roller_length*roller_length)}"/>
+  <xacro:property name="izz_val" value="${0.5 * roller_mass * roller_radius*roller_radius}"/>
+
+  <!-- ================= ماكرو الرول الواحد ================= -->
+  <xacro:macro name="roller_unit" params="name y_pos">
+    <link name="${name}">
+      <inertial>
+        <mass value="${roller_mass}"/>
+        <origin xyz="0 0 0" rpy="0 1.5707963 0"/>
+        <inertia ixx="${ixx_val}" ixy="0" ixz="0" iyy="${ixx_val}" iyz="0" izz="${izz_val}"/>
+      </inertial>
+      <visual>
+        <origin xyz="0 0 0" rpy="0 1.5707963 0"/>
+        <geometry><cylinder radius="${roller_radius}" length="${roller_length}"/></geometry>
+      </visual>
+      <collision>
+        <origin xyz="0 0 0" rpy="0 1.5707963 0"/>
+        <geometry><cylinder radius="${roller_radius}" length="${roller_length}"/></geometry>
+      </collision>
+    </link>
+
+    <joint name="${name}_joint" type="continuous">
+      <parent link="base_link"/>
+      <child link="${name}"/>
+      <origin xyz="3.0 ${y_pos} 0.5" rpy="0 0 0"/>
+      <axis xyz="1 0 0"/>
+      <limit effort="${max_effort}" velocity="${target_vel_rad * 2.0}"/>
+      <dynamics damping="10000.0" friction="0.0"/>
+    </joint>
+  </xacro:macro>
+
+  <!-- ماكرو مفصل التحكم في ros2_control -->
+  <xacro:macro name="roller_control" params="name">
+    <joint name="${name}_joint">
+      <command_interface name="velocity">
+        <param name="initial_value">${target_vel_rad}</param>
+      </command_interface>
+      <state_interface name="velocity"/>
+    </joint>
+  </xacro:macro>
+
+  <!-- ================= القاعدة والهيكل ================= -->
+  <link name="world"/>
+  <joint name="fixed_to_world" type="fixed">
+    <parent link="world"/>
+    <child link="base_link"/>
+  </joint>
+  <link name="base_link"/>
+
+  <link name="Frame">
+    <inertial>
+      <mass value="500.0"/>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <inertia ixx="666.770833" ixy="0" ixz="0" iyy="166.770833" iyz="0" izz="833.333333"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="2.0 4.0 0.05"/></geometry>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="2.0 4.0 0.05"/></geometry>
+    </collision>
+  </link>
+  <joint name="Frame_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="Frame"/>
+    <origin xyz="3.0 0.0 0.025" rpy="0 0 0"/>
+  </joint>
+
+  <!-- ================= استدعاء الرولات الـ 16 ================= -->
+  <xacro:roller_unit name="Roller_01" y_pos="1.85"/>
+  <xacro:roller_unit name="Roller_02" y_pos="1.60"/>
+  <xacro:roller_unit name="Roller_03" y_pos="1.35"/>
+  <xacro:roller_unit name="Roller_04" y_pos="1.10"/>
+  <xacro:roller_unit name="Roller_05" y_pos="0.85"/>
+  <xacro:roller_unit name="Roller_06" y_pos="0.60"/>
+  <xacro:roller_unit name="Roller_07" y_pos="0.35"/>
+  <xacro:roller_unit name="Roller_08" y_pos="0.10"/>
+  <xacro:roller_unit name="Roller_09" y_pos="-0.15"/>
+  <xacro:roller_unit name="Roller_10" y_pos="-0.40"/>
+  <xacro:roller_unit name="Roller_11" y_pos="-0.65"/>
+  <xacro:roller_unit name="Roller_12" y_pos="-0.90"/>
+  <xacro:roller_unit name="Roller_13" y_pos="-1.15"/>
+  <xacro:roller_unit name="Roller_14" y_pos="-1.40"/>
+  <xacro:roller_unit name="Roller_15" y_pos="-1.65"/>
+  <xacro:roller_unit name="Roller_16" y_pos="-1.90"/>
+
+  <!-- ================= نظام التحكم ================= -->
+  <ros2_control name="ConveyorSystem" type="system">
+    <hardware>
+      <plugin>isaacsim.ros2.bridge/IsaacSystem</plugin>
+    </hardware>
+    <xacro:roller_control name="Roller_01"/>
+    <xacro:roller_control name="Roller_02"/>
+    <xacro:roller_control name="Roller_03"/>
+    <xacro:roller_control name="Roller_04"/>
+    <xacro:roller_control name="Roller_05"/>
+    <xacro:roller_control name="Roller_06"/>
+    <xacro:roller_control name="Roller_07"/>
+    <xacro:roller_control name="Roller_08"/>
+    <xacro:roller_control name="Roller_09"/>
+    <xacro:roller_control name="Roller_10"/>
+    <xacro:roller_control name="Roller_11"/>
+    <xacro:roller_control name="Roller_12"/>
+    <xacro:roller_control name="Roller_13"/>
+    <xacro:roller_control name="Roller_14"/>
+    <xacro:roller_control name="Roller_15"/>
+    <xacro:roller_control name="Roller_16"/>
+  </ros2_control>
+
+</robot>
