@@ -1,6 +1,6 @@
 # Isaac Digital Twin — Vendor-Neutral Platform
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23312010.svg)](https://zenodo.org/badge/DOI/10.5281/zenodo.23312010)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.CONCEPT_DOI.svg)](https://doi.org/10.5281/zenodo.23312010)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Status](https://img.shields.io/badge/Status-Active-brightgreen)](CHANGELOG.md)
 [![Tests](https://img.shields.io/badge/Tests-90%20pytest%20%2B%209%20standalone-success)](#testing)
