@@ -8,18 +8,21 @@
 
 An industrial-grade **Digital Twin platform** for robot arms driven by
 **Siemens S7-1500** PLCs, synchronized with **NVIDIA Isaac Sim** through
-**ROS 2**.
+**ROS 2**. The repository hosts **two parallel active branches**:
+**Gen 5** (safety-supervised, C++ `ros2_control` plugins) and **Gen 4**
+(vendor-neutral, Python configuration-driven).
 
 ![S7-1500T ↔ ROS2 ↔ Isaac Sim](https://raw.githubusercontent.com/Nebras4u/isaac-plc-digital-twin/main/yaskawa/docs/images/PLC-ROS2-ISAAC.jpg)
 
 The repository hosts multiple generations of the platform, side by side:
 
-| Generation                 | Robot               | Transport                                        | Location                             | Status       |
-| :------------------------- | :------------------ | :----------------------------------------------- | :----------------------------------- | :----------- |
-| **Gen 4 — Vendor-Neutral** | Any (config-driven) | tcp_json / opcua / plc_api / **ads** / **snap7** | [`vendor-neutral/`](vendor-neutral/) | **Active**   |
-| Gen 3 — Vendor-Neutral     | Any (config-driven) | tcp_json / opcua / plc_api                       | [`vendor-neutral/`](vendor-neutral/) | Predecessor  |
-| Gen 2 — Yaskawa GP110      | Yaskawa GP110       | OPC UA                                           | [`yaskawa/`](yaskawa/)               | Reference    |
-| Gen 1 — KUKA KR210         | KUKA KR210 L150 L   | TCP/JSON                                         | [`kuka/`](kuka/)                     | Reference    |
+| Generation                       | Robot               | Transport                                        | Location                                                 | Status       |
+| :------------------------------- | :------------------ | :----------------------------------------------- | :------------------------------------------------------- | :----------- |
+| **Gen 5 — Safety-Supervised RT** | Any (config-driven) | **snap7** (Protocol v2, CRC32 + session)         | [`robot_supervised_control/`](robot_supervised_control/) | **Active**   |
+| **Gen 4 — Vendor-Neutral**       | Any (config-driven) | tcp_json / opcua / plc_api / **ads** / **snap7** | [`vendor-neutral/`](vendor-neutral/)                     | **Active**   |
+| Gen 3 — Vendor-Neutral           | Any (config-driven) | tcp_json / opcua / plc_api                       | [`vendor-neutral/`](vendor-neutral/)                     | Predecessor  |
+| Gen 2 — Yaskawa GP110            | Yaskawa GP110       | OPC UA                                           | [`yaskawa/`](yaskawa/)                                   | Reference    |
+| Gen 1 — KUKA KR210               | KUKA KR210 L150 L   | TCP/JSON                                         | [`kuka/`](kuka/)                                         | Reference    |
 
 ## Latest Scene Update: KUKA Glass-Picking Cell (Manual ROS 2 Phase)
 
@@ -39,8 +42,6 @@ environment for **automated glass-sheet handling on a production line**:
   `wcs_gui.py` are transmitted as direct **ROS 2** joint/motion commands
   to drive the simulated KUKA arm with full gravity and safety-watchdog
   enforcement enabled.
-
-
 
 ## Safety Notice
 
@@ -101,11 +102,66 @@ and does not indicate a regression.
 > `--network host`. All 4 ADS connection tests pass in 0.04 s. See
 > [`vendor-neutral/docs/beckhoff_ads_setup.md`](vendor-neutral/docs/beckhoff_ads_setup.md).
 
+## Active Development: `robot_supervised_control/` (Gen 5 — v3.1)
+
+The **latest architectural upgrade** in this repository. `robot_supervised_control/`
+is a **deterministic, safety-supervised control architecture** implemented
+as **C++ `ros2_control` plugins** running at **50 Hz (20 ms cycle)**, with
+**Protocol v2** over Snap7 to a Siemens S7-1500 PLC acting as a **pure
+safety supervisor** (no Technology Objects or kinematics inside the PLC).
+
+### Why a new generation?
+
+Gen 4 (Python, `vendor-neutral/`) optimizes for **vendor-neutrality and
+transport breadth**. Gen 5 optimizes for **deterministic real-time safety
+supervision** — the two goals pull in different directions, so they evolve
+side by side rather than replacing one another.
+
+### Architectural highlights
+
+- **Strict dual-thread decoupling (C++):**
+  - `RtExecutor::rt_loop()` — deterministic compute @ 20 ms, `SCHED_FIFO`,
+    CPU-pinned, `mlockall`, **zero blocking syscalls**.
+  - `RtExecutor::io_loop()` — isolated Snap7 TCP I/O with exponential
+    reconnect backoff. Communicates with the RT thread via **wait-free SPSC
+    triple buffers** (`spsc_triple_buffer.hpp`) to eliminate mutex priority
+    inversion.
+- **Two `ros2_control` plugins:**
+  - `RobotCartesianRtController` (`ControllerInterface`) — OPW analytic IK +
+    Ruckig jerk-limited trajectory generation. Safety gate reads
+    `safety/comm_ok`, `safety/plc_state`, `safety/plc_axis_enable`; holds and
+    discards stale commands whenever motion is not allowed.
+  - `RobotSupervisorSystem` (`SystemInterface`) — **Proposer** side. Latched
+    request state machine (`ReqState`), R-12 falling-edge interlock, R-04
+    degraded-link E-Stop pass-through, full lifecycle hooks, 15 exported
+    safety & diagnostic state interfaces.
+- **Protocol v2 binary wire contract** (Big-Endian, IEEE 802.3 CRC32):
+  - `DB100` (`DB_ROS_Proposal`, 72 B) — `proposal_id` upgraded to `u32`,
+    random `session_id` per TCP reconnect, `version = 2`.
+  - `DB101` (`DB_PLC_Feedback`, 192 B) — `ack_proposal_id` `u32`,
+    `session_id` echo, `max_step_deg[6]`, `max_vel_deg_s`.
+- **Fail-closed step guard:** if `max_step_rad` is invalid or `<= 0`, `flags`
+  are cleared and `state_request` is forced to `Idle`.
+- **PLC as pure safety supervisor** (`FB_RobotSupervisor` in `OB30`): verifies
+  CRC32, version, session, liveness, directional soft limits, step budgets.
+  Latched state machine: `BOOT → COMM_WAIT → IDLE → ENABLING → READY → RUNNING`,
+  plus latched `FAULT (6)`, `ESTOP (7)`, `LOST (8)`.
+- **Isaac Sim plant bridge** (`isaac_plant_bridge_full.py`): monotonic 150 ms
+  watchdog (R-07), corrupt-frame timestamp isolation (R-08), smooth recovery
+  (R-09), blocking PLC states `{6,7,8}` (R-25), `DB39` physics-alive gating
+  (`PHYSICS_STALE_S = 100 ms`).
+- **Latched E-Stop & comm-loss recovery** — 4-step operator sequence:
+  `axis_enable=0` (falling edge) → `reset=1` → `reset=0` → `axis_enable=1`.
+
+**See [`robot_supervised_control/README.md`](robot_supervised_control/README.md)
+for the full architecture walkthrough, protocol tables, safety-rule matrix,
+and build/run/test instructions.**
+
 ## Active Development: `vendor-neutral/` (Gen 4 — v4.0.0)
 
-The current generation removes hard-coded coupling to any specific robot
-or PLC vendor. **Switch robots and PLCs by editing YAML — not by editing
-Python.**
+The current **vendor-neutral** generation. Removes hard-coded coupling to
+any specific robot or PLC vendor. **Switch robots and PLCs by editing
+YAML — not by editing Python.**
 
 Highlights:
 
@@ -221,6 +277,36 @@ Highlights:
 ## Recent Changes
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the full list. Latest entries:
+
+**Unreleased — Gen 5: `robot_supervised_control/` (v3.1 Industrial Grade):**
+- **New folder `robot_supervised_control/`** — deterministic, safety-supervised
+  control architecture as C++ `ros2_control` plugins at 50 Hz.
+- **Strict dual-thread decoupling:** `rt_loop()` (deterministic compute,
+  `SCHED_FIFO`, `mlockall`, zero blocking syscalls) vs `io_loop()` (Snap7 TCP
+  with exponential reconnect backoff); wait-free SPSC triple buffers between
+  them.
+- **Protocol v2** on `DB100` / `DB101`: 32-bit `proposal_id`, 16-bit random
+  `session_id` per reconnect, explicit `version = 2`, `ack_proposal_id` /
+  `session_id` echo in `DB101`, CRC32 shifted to offset 172.
+- **Latched `ReqState` state machine** with mandatory `axis_enable`
+  falling-edge interlock (R-12) and degraded-link E-Stop pass-through (R-04).
+- **Fail-closed step guard:** `max_step_rad <= 0` → flags cleared, forced
+  `Idle`.
+- **Velocity / tracking watchdog** active in `ingest_feedback()`.
+- **Hardened Isaac Sim plant bridge** (`isaac_plant_bridge_full.py`): monotonic
+  150 ms watchdog inside `on_physics_step()` (R-07), corrupt-frame timestamp
+  isolation (R-08), smooth post-recovery stepping (R-09), blocking PLC states
+  `{6,7,8}` (R-25), `plant_heartbeat` advances only while physics steps run
+  within `PHYSICS_STALE_S = 100 ms`.
+- **Full lifecycle hooks** in `RobotSupervisorSystem` (`on_cleanup`,
+  `on_error`, `on_shutdown`).
+- **15 exported safety & diagnostic state interfaces** on
+  `/dynamic_joint_states`.
+- **26 automated + 4 HIL fault-injection tests** covering CRC, `NaN`, session
+  isolation, frozen heartbeat, stale commands, E-Stop pass-through, zero step
+  budget, session-echo gating, soft-limit recovery, ROS 2 freeze, and PLC
+  glitch.
+- **See [`robot_supervised_control/README.md`](robot_supervised_control/README.md).**
 
 **Unreleased — Protocol Comparison (ADS / OPC UA / Snap7 / TCP-JSON):**
 - **Measured full-loop `cycle_ns`** across all four transports on the
@@ -486,9 +572,25 @@ and earlier.
 
 The vendor-neutral philosophy is being extended to encompass broader
 hardware ecosystems, software runtimes, and the **simulation layer**
-itself.
+itself. Two complementary paths are active:
 
-### 1. Unified Control Layer (Multi-PLC Vendor expansion)
+### 1. Gen 5 — Safety-Supervised RT (path in progress)
+
+Gen 5 (`robot_supervised_control/`) explores the **deterministic
+real-time + latched safety** axis, complementary to Gen 4's
+vendor-neutrality:
+
+- **Merge Gen 5's latched safety contracts** (R-04, R-12) and **Protocol v2**
+  (session IDs, u32 proposal IDs) into the Gen 4 vendor-neutral
+  abstraction, so both branches share a single safety model.
+- **Certification-readiness path:** Gen 5 already documents the
+  IEC 61508 / ISO 13849-1 boundary. The next step is a formal FMEA/FMEDA
+  and validation against the actual end-effector, payload, and workspace
+  (see `robot_supervised_control/docs/FAILURE_MODE_ANALYSIS.md`).
+- **`PREEMPT_RT` verification** on physical hardware (Gen 5 already
+  pre-checks `/sys/kernel/realtime`).
+
+### 2. Unified Control Layer (Multi-PLC Vendor expansion)
 
 - **Beckhoff TwinCAT 3 (ADS) — Implemented & measured:** Native support
   for Beckhoff TwinCAT 3 is integrated into our vendor-neutral
@@ -507,7 +609,7 @@ itself.
 - **Additional PLC vendors** will be considered as the abstraction
   matures.
 
-### 2. Multi-Simulator Agnostic Framework
+### 3. Multi-Simulator Agnostic Framework
 
 - **Isaac Sim** remains a first-class target, but will also be brought
   under the same vendor-neutral abstraction.
@@ -518,7 +620,7 @@ The long-term goal is a fully portable digital twin: change the robot,
 the PLC ecosystem (Siemens/TwinCAT/OPC UA/TCP-JSON), or the simulator
 by editing configuration — not by rewriting the core platform.
 
-### 3. Industrial Type-Safety (v4.0 baseline)
+### 4. Industrial Type-Safety (v4.0 baseline)
 
 v4.0 established the industrial type-safety layer (per-signal
 `min`/`max`/`strict`, wire type check, boot handshake, per-signal
@@ -532,7 +634,25 @@ to a stricter type model can be staged per signal.
 
 ````text
 .
-├── vendor-neutral/              # Active — Gen 4 (v4.0.0)
+├── robot_supervised_control/    # Active — Gen 5 (v3.1, C++ ros2_control)
+│   ├── README.md                # Full Gen 5 documentation
+│   ├── CMakeLists.txt
+│   ├── package.xml
+│   ├── plugin_description.xml
+│   ├── include/
+│   │   ├── opw_kinematics/      # Vendored analytic IK
+│   │   └── robot_supervised_control/
+│   ├── src/                     # plc_bridge, rt_executor, plugins, protocol
+│   ├── test/                    # 5 GTest + 1 pytest
+│   ├── config/                  # controllers.yaml, xacro hardware block
+│   ├── launch/                  # test_supervisor.launch.py
+│   ├── docs/                    # FAILURE_MODE_ANALYSIS.md, images/
+│   ├── plc/                     # FB_RobotSupervisor SCL source
+│   ├── kuka_kr210/              # KR210 asset package
+│   ├── isaac_plant_bridge_full.py
+│   ├── wcs_gui.py
+│   └── nebras.usd
+├── vendor-neutral/              # Active — Gen 4 (v4.0.0, Python)
 │   ├── README.md                # Full Gen 4 documentation
 │   ├── docs/                    # Includes beckhoff_ads_setup.md
 │   ├── linux/
@@ -547,6 +667,37 @@ to a stricter type model can be staged per signal.
 ├── docs/                        # Cross-generation documentation
 └── README.md                    # This file
 ````
+
+## Quick Start (Gen 5 / v3.1 — Safety-Supervised RT)
+
+````bash
+cd robot_supervised_control
+
+# 1. Build the ros2_control plugins
+colcon build --packages-select robot_supervised_control \
+    --cmake-args -DCMAKE_BUILD_TYPE=Release
+source install/setup.bash
+
+# 2. Terminal 1 — Isaac Sim plant bridge (run from package root)
+python3 isaac_plant_bridge_full.py
+
+# 3. Terminal 2 — ros2_control + controller manager
+ros2 launch robot_supervised_control test_supervisor.launch.py
+
+# 4. Terminal 3 — activate controller & send a target
+ros2 control load_controller --set-state active cartesian_controller
+ros2 topic pub /cartesian_controller/target_pose \
+    geometry_msgs/PoseStamped '{header: {frame_id: base_link}, pose: {...}}'
+````
+
+For **production / HIL** (`production_mode:=true`, `require_rt:=true`),
+configure the hardware parameters in `config/robot_6dof_hw.xacro` and use
+the same launch file. A dedicated production launch file is a known TODO —
+see [`robot_supervised_control/README.md`](robot_supervised_control/README.md)
+§8 for details.
+
+Full instructions:
+[`robot_supervised_control/README.md`](robot_supervised_control/README.md).
 
 ## Quick Start (Gen 4 / v4.0.0)
 
@@ -585,15 +736,17 @@ Full instructions: [`vendor-neutral/README.md`](vendor-neutral/README.md).
 
 ## Documentation
 
-| Document                                                                                 | Description                                        |
-| :--------------------------------------------------------------------------------------- | :------------------------------------------------- |
-| [`vendor-neutral/README.md`](vendor-neutral/README.md)                                   | Gen 4 (active) — vendor-neutral platform           |
-| [`vendor-neutral/docs/beckhoff_ads_setup.md`](vendor-neutral/docs/beckhoff_ads_setup.md) | TwinCAT 3 (ADS) setup, routes, and troubleshooting |
-| [`vendor-neutral/docs/latency_comparison.md`](vendor-neutral/docs/latency_comparison.md) | Full latency comparison across transports          |
-| [`kuka/README.md`](kuka/README.md)                                                       | Gen 1 — KUKA KR210                                 |
-| [`yaskawa/docs/README.md`](yaskawa/docs/README.md)                                       | Gen 2 — Yaskawa GP110                              |
-| [`CHANGELOG.md`](CHANGELOG.md)                                                           | All generations                                    |
-| [`docs/comparison.md`](docs/comparison.md)                                               | Side-by-side comparison                            |
+| Document                                                                                                           | Description                                        |
+| :----------------------------------------------------------------------------------------------------------------- | :------------------------------------------------- |
+| [`robot_supervised_control/README.md`](robot_supervised_control/README.md)                                         | **Gen 5 (active)** — Safety-Supervised RT (C++)    |
+| [`robot_supervised_control/docs/FAILURE_MODE_ANALYSIS.md`](robot_supervised_control/docs/FAILURE_MODE_ANALYSIS.md) | Gen 5 — FMEA / safety boundary                     |
+| [`vendor-neutral/README.md`](vendor-neutral/README.md)                                                             | Gen 4 (active) — vendor-neutral platform           |
+| [`vendor-neutral/docs/beckhoff_ads_setup.md`](vendor-neutral/docs/beckhoff_ads_setup.md)                           | TwinCAT 3 (ADS) setup, routes, and troubleshooting |
+| [`vendor-neutral/docs/latency_comparison.md`](vendor-neutral/docs/latency_comparison.md)                           | Full latency comparison across transports          |
+| [`kuka/README.md`](kuka/README.md)                                                                                 | Gen 1 — KUKA KR210                                 |
+| [`yaskawa/docs/README.md`](yaskawa/docs/README.md)                                                                 | Gen 2 — Yaskawa GP110                              |
+| [`CHANGELOG.md`](CHANGELOG.md)                                                                                     | All generations                                    |
+| [`docs/comparison.md`](docs/comparison.md)                                                                         | Side-by-side comparison                            |
 
 ## How to Cite
 
@@ -602,7 +755,7 @@ If you use this software in academic work, please cite:
 ````bibtex
 @software{damsarkho2026isaac,
   author       = {Damsarkho, Nebras},
-  title        = {{Isaac Digital Twin — Vendor-Neutral Platform for
+  title        = {{Isaac Digital Twin — Multi-Generation Platform for
                    PLC, ROS 2, and Isaac Sim}},
   month        = oct,
   year         = 2026,
@@ -615,15 +768,23 @@ If you use this software in academic work, please cite:
 
 Or in plain text:
 
-> Damsarkho, N. (2026). *Isaac Digital Twin — Vendor-Neutral Platform
+> Damsarkho, N. (2026). *Isaac Digital Twin — Multi-Generation Platform
 > for PLC, ROS 2, and Isaac Sim* (Version 4.0.0) [Computer software].
 > Zenodo. https://doi.org/10.5281/zenodo.23312012
+
+> **Note:** The Concept DOI `10.5281/zenodo.23312010` represents **all
+> versions** and always resolves to the latest one. The citation above
+> uses the **v4.0.0 version DOI** (`23312012`). For Gen 5 (`v3.1`), use
+> the version DOI printed on its Zenodo record page, or use the Concept
+> DOI to cite the platform as a whole.
 
 ## Contact
 
 - **YouTube:** [Digital Twin Series](https://youtu.be/WJemdEiOvjo?si=-mcqD3JBq48y-0ik)
+- **Demo video (Gen 5):** [Vendor-Neutral Robot Control — ROS 2 proposes, PLC decides](https://youtu.be/ttbR9EkX9FE)
 - **Developer:** [Nebras Damsarkho](nebras4u@gmail.com)
 - **Repository:** [isaac-plc-digital-twin](https://github.com/Nebras4u/isaac-plc-digital-twin)
+- **Gen 5 folder:** <https://github.com/Nebras4u/isaac-plc-digital-twin/tree/main/robot_supervised_control>
 
 ---
 
