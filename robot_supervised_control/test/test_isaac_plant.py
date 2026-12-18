@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Unit tests for IsaacPlantBridge (isaac_plant.py)
+Unit tests for IsaacPlantBridge (isaac_plant.py) - Dual-Socket Modbus TCP version
 
 Focus: contract rules R-03, R-07, R-08, R-09, R-25
 - CRC-valid frames only refresh timestamps
-- Freshness judged by monotonic clock (even when I/O thread is blocked)
+- Freshness judged by monotonic clock (even when RX I/O thread is blocked)
 - Blocking PLC states (FAULT/ESTOP/LOST) force hold
 - Step limiting + discard of stale approved target + smooth recovery
+- Dual-socket RX (_rx_loop) and TX (_tx_loop) separation + suction command
 """
 
 import struct
@@ -17,48 +18,44 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-# ── Minimal stand-in so we can import without Omni / Snap7────────────────
+# ── Minimal stand-in so we can import without Omni / ROS ──────────────────
 import sys
 from types import ModuleType
 
-snap7_mod = ModuleType("snap7")
-class FakeClient:
-    def __init__(self):
-        self._connected = False
-        self._params = {}
-    def set_param(self, param, value):
-        self._params[param] = value
-    def connect(self, ip, rack, slot):
-        self._connected = True
-    def get_connected(self):
-        return self._connected
-    def disconnect(self):
-        self._connected = False
-    def destroy(self):
-        pass
-    def db_read(self, db, start, size):
-        return b"\x00" * size
-    def db_write(self, db, start, data):
-        self.last_write = (db, start, bytes(data))
-snap7_mod.Client = FakeClient
-sys.modules["snap7"] = snap7_mod
-
 for name in ("omni", "omni.usd", "omni.physx", "omni.timeline",
-             "omni.physics", "omni.physics.tensors", "pxr", "pxr.UsdPhysics"):
+             "omni.physics", "omni.physics.tensors", "pxr", "pxr.UsdPhysics", "pxr.UsdGeom", "pxr.Sdf", "pxr.Gf", "pxr.Usd"):
     sys.modules[name] = ModuleType(name)
 sys.modules["omni"].usd = sys.modules["omni.usd"]
 sys.modules["omni"].physx = sys.modules["omni.physx"]
 sys.modules["omni"].timeline = sys.modules["omni.timeline"]
 sys.modules["omni"].physics = sys.modules["omni.physics"]
-sys.modules["omni.physics"].tensors = sys.modules["omni.physics.tensors"]
-sys.modules["pxr"].UsdPhysics = sys.modules["pxr.UsdPhysics"]
+sys.modules["omni"].physics.tensors = sys.modules["omni.physics.tensors"]
+for sub in ("UsdPhysics", "UsdGeom", "Sdf", "Gf", "Usd"):
+    setattr(sys.modules["pxr"], sub, sys.modules[f"pxr.{sub}"])
 
 # Mock stage traversal so importing isaac_plant does not fail on find_robot_root()
+
 class _FakePrim:
     def HasAPI(self, _): return True
     def GetPath(self): return "/World/Robot"
+    def IsValid(self): return False
+    def IsValid(self): return False
 class _FakeStage:
     def Traverse(self): return [_FakePrim()]
+    def GetPrimAtPath(self, _): return _FakePrim()
+    def GetPrimAtPath(self, _): return _FakePrim()
+class _FakeContext:
+    def get_stage(self): return _FakeStage()
+sys.modules["pxr.Gf"].Vec3d = lambda *a: tuple(a)
+sys.modules["pxr.UsdGeom"].GetStageMetersPerUnit = lambda _: 1.0
+
+class _OldFakePrim:
+    def HasAPI(self, _): return True
+    def GetPath(self): return "/World/Robot"
+    def IsValid(self): return False
+class _FakeStage:
+    def Traverse(self): return [_FakePrim()]
+    def GetPrimAtPath(self, _): return _FakePrim()
 class _FakeContext:
     def get_stage(self): return _FakeStage()
 sys.modules["omni.usd"].get_context = lambda: _FakeContext()
@@ -71,23 +68,45 @@ sys.modules["omni.physx"].get_physx_interface = lambda: type(
     "PX", (), {"subscribe_physics_step_events": lambda self, cb: None}
 )()
 
-import isaac_plant as plant
+import isaac_plant_bridge as plant
 
 # Stop the module-level background bridge started on import
 plant.plant_bridge.stop()
 
 # ── Helpers ───────────────────────────────────────────────────────────────
 NUM_JOINTS = 6
-MAX_STEP = plant.MAX_VEL_DEG_S * plant.CYCLE_PERIOD_S
+DT_STEP = 0.020
+MAX_STEP = plant.MAX_VEL_DEG_S * DT_STEP
 
 
-def make_rx_frame(pos_deg, hb=1, flags=0x01, plc_state=5, corrupt=False):
-    """Build a 64-byte frame matching the plant's expected layout."""
+class FakeModbusClient:
+    def __init__(self):
+        self._connected = False
+        self.last_write = None
+        self.read_fn = None
+
+    def connect(self):
+        self._connected = True
+
+    def close(self):
+        self._connected = False
+
+    def read_input_registers_bytes(self, start_addr: int, count: int) -> bytes:
+        if self.read_fn is not None:
+            return self.read_fn(start_addr, count)
+        return b"\x00" * (count * 2)
+
+    def write_multiple_registers_bytes(self, start_addr: int, raw_bytes: bytes):
+        self.last_write = (start_addr, bytes(raw_bytes))
+
+
+def make_rx_frame(pos_deg, hb=1, flags=0x01, plc_state=5, suction_cmd=0, corrupt=False):
+    """Build a 66-byte frame (33 Modbus registers) matching the plant's expected layout."""
     payload = struct.pack(">6diBBH", *pos_deg, hb, flags, plc_state, 0)
     crc = zlib.crc32(payload) & 0xFFFFFFFF
     if corrupt:
         crc ^= 0xDEADBEEF
-    return payload + struct.pack(">I", crc) + b"\x00" * 4
+    return payload + struct.pack(">I", crc) + b"\x00" * 4 + struct.pack(">H", suction_cmd)
 
 
 def unpack_tx(buf):
@@ -105,13 +124,26 @@ def unpack_tx(buf):
     }
 
 
+def run_one_rx_cycle(bridge, frame):
+    """Execute a single iteration of _rx_loop with a mocked RX client."""
+    rx_client = FakeModbusClient()
+    rx_client.read_fn = lambda addr, cnt: frame
+    bridge._client_rx = rx_client
+    bridge._connected_rx = True
+
+    def stop_after_one(_dt):
+        bridge._running = False
+
+    bridge._running = True
+    with patch("time.sleep", side_effect=stop_after_one):
+        bridge._rx_loop()
+
+
 # ── Fixtures ─────────────────────────────────────────────────────────────
 @pytest.fixture
 def bridge():
     b = plant.IsaacPlantBridge(plc_ip="127.0.0.1")
     b._running = False
-    b.connected = True
-    b.client = FakeClient()
     b.actual_pos_deg = np.zeros(NUM_JOINTS)
     b.rx_target_deg = np.zeros(NUM_JOINTS)
     b.approved_pos_deg = np.zeros(NUM_JOINTS)
@@ -119,16 +151,14 @@ def bridge():
     yield b
     b.stop()
 
-
 # ── Tests ────────────────────────────────────────────────────────────────
 class TestCrcAndFreshness:
-    def test_valid_frame_refreshes_timestamps(self, bridge):
+    def test_valid_frame_refreshes_timestamps_and_suction(self, bridge):
         now = time.monotonic()
         pos = np.array([10.0, -5.0, 0, 0, 0, 0])
-        frame = make_rx_frame(pos, hb=42, flags=0x01, plc_state=5)
+        frame = make_rx_frame(pos, hb=42, flags=0x01, plc_state=5, suction_cmd=1)
 
-        with patch.object(bridge.client, "db_read", return_value=frame):
-            bridge._exchange_data()
+        run_one_rx_cycle(bridge, frame)
 
         with bridge._lock:
             assert bridge._last_valid_rx_time >= now
@@ -136,6 +166,7 @@ class TestCrcAndFreshness:
             assert bridge._last_plc_hb_time >= now
             assert bridge._rx_axis_enable is True
             assert bridge._rx_plc_state == 5
+            assert bridge._mb_suction_cmd is True
             np.testing.assert_allclose(bridge.rx_target_deg, pos)
 
     def test_corrupt_frame_does_not_refresh(self, bridge):
@@ -146,8 +177,7 @@ class TestCrcAndFreshness:
             bridge._last_plc_hb = 10
 
         frame = make_rx_frame(np.zeros(6), hb=99, corrupt=True)
-        with patch.object(bridge.client, "db_read", return_value=frame):
-            bridge._exchange_data()
+        run_one_rx_cycle(bridge, frame)
 
         with bridge._lock:
             assert bridge._last_valid_rx_time == 100.0
@@ -157,8 +187,7 @@ class TestCrcAndFreshness:
     def test_non_finite_rejected(self, bridge):
         pos = np.array([np.nan, 0, 0, 0, 0, 0])
         frame = make_rx_frame(pos, hb=1)
-        with patch.object(bridge.client, "db_read", return_value=frame):
-            bridge._exchange_data()
+        run_one_rx_cycle(bridge, frame)
         with bridge._lock:
             assert bridge.crc_errors == 1
 
@@ -175,10 +204,10 @@ class TestCommandAllowed:
             assert bridge.command_allowed_locked(now) is True
 
     def test_stale_rx_timeout(self, bridge):
-        """R-07 / T_plc_live_plant"""
+        """R-07 / PLC_HB_TIMEOUT_S (80ms)"""
         now = time.monotonic()
         with bridge._lock:
-            bridge._last_valid_rx_time = now - 0.200
+            bridge._last_valid_rx_time = now - 0.120
             bridge._last_plc_hb_time = now
             bridge._rx_axis_enable = True
             bridge._rx_estop = False
@@ -189,7 +218,7 @@ class TestCommandAllowed:
         now = time.monotonic()
         with bridge._lock:
             bridge._last_valid_rx_time = now
-            bridge._last_plc_hb_time = now - 0.200
+            bridge._last_plc_hb_time = now - 0.120
             bridge._rx_axis_enable = True
             bridge._rx_estop = False
             bridge._rx_plc_state = 5
@@ -227,12 +256,10 @@ class TestStepLimitAndHold:
         """Approved target may move at most MAX_STEP_DEG per cycle."""
         target = np.array([50.0, 0, 0, 0, 0, 0])
         frame = make_rx_frame(target, hb=1, flags=0x01, plc_state=5)
-
-        with patch.object(bridge.client, "db_read", return_value=frame):
-            bridge._exchange_data()
+        run_one_rx_cycle(bridge, frame)
 
         out_target = bridge.compute_physics_target(
-            np.zeros(6), np.zeros(6), dt=plant.CYCLE_PERIOD_S
+            np.zeros(6), np.zeros(6), dt=DT_STEP
         )
         delta = out_target - bridge.actual_pos_deg
         assert np.all(np.abs(delta) <= MAX_STEP + 1e-9)
@@ -247,7 +274,7 @@ class TestStepLimitAndHold:
             bridge._last_valid_rx_time = time.monotonic() - 1.0  # force stale
 
         # 1. During timeout: must hold actual pose and wipe old targets
-        target_hold = bridge.compute_physics_target(actual, np.zeros(6), dt=plant.CYCLE_PERIOD_S)
+        target_hold = bridge.compute_physics_target(actual, np.zeros(6), dt=DT_STEP)
         np.testing.assert_array_equal(target_hold, actual)
         with bridge._lock:
             np.testing.assert_array_equal(bridge.approved_pos_deg, actual)
@@ -256,45 +283,46 @@ class TestStepLimitAndHold:
         # 2. Link recovers with a distant target: must step by at most MAX_STEP
         distant = actual + 40.0
         frame = make_rx_frame(distant, hb=2, flags=0x01, plc_state=5)
-        with patch.object(bridge.client, "db_read", return_value=frame):
-            bridge._exchange_data()
+        run_one_rx_cycle(bridge, frame)
 
-        target_resume = bridge.compute_physics_target(actual, np.zeros(6), dt=plant.CYCLE_PERIOD_S)
+        target_resume = bridge.compute_physics_target(actual, np.zeros(6), dt=DT_STEP)
         np.testing.assert_allclose(target_resume, actual + MAX_STEP)
 
     def test_blocked_io_thread_still_triggers_watchdog(self):
-        """R-07: Physics step watchdog stops motion even if I/O thread hangs in db_read."""
+        """R-07: Physics step watchdog stops motion even if RX I/O thread hangs in read."""
         b = plant.IsaacPlantBridge(plc_ip="127.0.0.1")
         block_event = threading.Event()
         hb_counter = [0]
 
-        def controlled_db_read(db, start, size):
+        def controlled_read(start_addr, count):
             if block_event.is_set():
-                time.sleep(0.35)  # exceed PLC_HB_TIMEOUT_S (0.150s)
+                time.sleep(0.25)  # exceed PLC_HB_TIMEOUT_S (0.080s)
             hb_counter[0] += 1
             return make_rx_frame(
                 np.array([30.0, 0, 0, 0, 0, 0]), hb=hb_counter[0], flags=0x01, plc_state=5
             )
 
-        fake_client = FakeClient()
-        fake_client.db_read = controlled_db_read
+        def make_fake_client(timeout=0.12):
+            c = FakeModbusClient()
+            c.read_fn = controlled_read
+            return c
 
-        b.compute_physics_target(np.zeros(6), np.zeros(6), dt=plant.CYCLE_PERIOD_S)
-        with patch.object(b, "_make_client", return_value=fake_client):
+        b.compute_physics_target(np.zeros(6), np.zeros(6), dt=DT_STEP)
+        with patch.object(b, "_make_client", side_effect=make_fake_client):
             b.start()
             try:
                 # Wait for initial healthy exchange
-                time.sleep(0.06)
+                time.sleep(0.05)
                 actual = np.zeros(6)
-                t1 = b.compute_physics_target(actual, np.zeros(6), dt=plant.CYCLE_PERIOD_S)
+                t1 = b.compute_physics_target(actual, np.zeros(6), dt=DT_STEP)
                 assert t1[0] > 0.0  # moving initially
 
-                # Hang the I/O thread
+                # Hang the RX I/O thread
                 block_event.set()
-                time.sleep(0.20)  # > 150ms watchdog
+                time.sleep(0.12)  # > 80ms watchdog
 
-                t2 = b.compute_physics_target(actual, np.zeros(6), dt=plant.CYCLE_PERIOD_S)
-                np.testing.assert_array_equal(t2, actual)  # held at actual despite hung I/O
+                t2 = b.compute_physics_target(actual, np.zeros(6), dt=DT_STEP)
+                np.testing.assert_array_equal(t2, actual)  # held at actual despite hung RX
             finally:
                 block_event.clear()
                 b.stop()
@@ -302,22 +330,28 @@ class TestStepLimitAndHold:
 
 class TestFeedbackTx:
     def test_feedback_crc_and_flags(self, bridge):
-        bridge.actual_pos_deg = np.linspace(0, 5, 6)
-        bridge.actual_vel_deg_s = np.linspace(0, 1, 6)
+        pos = np.linspace(0, 5, 6)
+        vel = np.linspace(0, 1, 6)
         bridge.plant_ready = True
         bridge.plant_fault = False
         bridge.plant_homed = True
         bridge.plant_hw_estop = False
-        bridge.compute_physics_target(bridge.actual_pos_deg, bridge.actual_vel_deg_s, dt=plant.CYCLE_PERIOD_S)
+        bridge.push_encoder_from_physics(pos, vel, now=time.monotonic())
 
-        frame = make_rx_frame(np.zeros(6), hb=1)
-        with patch.object(bridge.client, "db_read", return_value=frame):
-            bridge._exchange_data()
+        tx_client = FakeModbusClient()
+        bridge._client_tx = tx_client
+        bridge._connected_tx = True
 
-        assert hasattr(bridge.client, "last_write")
-        db, start, buf = bridge.client.last_write
-        assert db == plant.DB_TO_PLC
-        assert start == 0
+        def stop_after_one(_dt):
+            bridge._running = False
+
+        bridge._running = True
+        with patch("time.sleep", side_effect=stop_after_one):
+            bridge._tx_loop()
+
+        assert tx_client.last_write is not None
+        start_addr, buf = tx_client.last_write
+        assert start_addr == 36
         assert len(buf) == 128
 
         parsed = unpack_tx(buf)
@@ -325,7 +359,7 @@ class TestFeedbackTx:
         assert parsed["flags"] & 0x01
         assert parsed["flags"] & 0x04
         assert not (parsed["flags"] & 0x02)
-        np.testing.assert_allclose(parsed["pos"], bridge.actual_pos_deg)
+        np.testing.assert_allclose(parsed["pos"], pos)
 
 
 class TestLinkDown:
