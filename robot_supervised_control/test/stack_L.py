@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 import math
+import socket
+import struct
 import threading
 import time
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy
 from control_msgs.msg import DynamicJointState
 from geometry_msgs.msg import PoseStamped
@@ -15,8 +18,8 @@ JOINT_NAMES = ['joint_a1', 'joint_a2', 'joint_a3', 'joint_a4', 'joint_a5', 'join
 TOOL_OFFSET_X = 0.195
 TOOL_FRAME_RY_DEG = 90.0
 
-CRUISE_SPEED_MPS = 0.45
-STREAM_HZ = 25.0
+CRUISE_SPEED_MPS = 0.85
+STREAM_HZ = 50.0
 
 SEGMENTS = [
     ("traj", "Approach Line", [
@@ -46,6 +49,33 @@ SEGMENTS = [
         [2.151, 0.105, 0.834, -179.9,   0.0, -174.8],
     ], CRUISE_SPEED_MPS),
 ]
+
+# ── Persistent Modbus socket (fix #1) ──────────────────────────────
+_suction_sock = None
+_suction_tid = 0
+_suction_lock = threading.Lock()
+
+def send_modbus_suction(state: bool):
+    global _suction_sock, _suction_tid
+    with _suction_lock:
+        try:
+            if _suction_sock is None:
+                _suction_sock = socket.create_connection(("127.0.0.1", 5020), timeout=0.5)
+                _suction_sock.settimeout(0.5)
+                _suction_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _suction_tid = (_suction_tid + 1) & 0xFFFF
+            val = 1 if state else 0
+            pkt = struct.pack(">HHHBBHHBH", _suction_tid, 0, 9, 1, 16, 100, 1, 2, val)
+            _suction_sock.sendall(pkt)
+            _suction_sock.recv(12)
+        except Exception as e:
+            print(f"[WARN] Modbus suction write failed: {e}")
+            try:
+                if _suction_sock is not None:
+                    _suction_sock.close()
+            except Exception:
+                pass
+            _suction_sock = None
 
 def _euler_to_mat(rx, ry, rz):
     cx, sx = math.cos(rx), math.sin(rx)
@@ -120,6 +150,7 @@ def fk_tcp(q_rad):
          _tf(c3, 0, 0, ry=q_rad[4]) @ _tf(0, 0, 0, rx=-q_rad[5]) @ _tf(c4, 0, 0))
     R = T[:3, :3] @ _euler_to_mat(0.0, math.radians(TOOL_FRAME_RY_DEG), 0.0)
     return T[:3, 3], _mat_to_euler_deg(R)
+
 class SmoothSeqRunner(Node):
     def __init__(self):
         super().__init__('smooth_pick_and_place')
@@ -162,8 +193,22 @@ class SmoothSeqRunner(Node):
         m = Float64MultiArray(); m.data = [float(val)]; pub.publish(m)
 
     def _keep_alive_enable(self):
+        # Fix #2: send falling edge (0.0) once when transitioning into FAULT/LOST
+        prev_bad = False
         while self._keep_enabled and rclpy.ok():
+            with self._lock:
+                st = self.plc_state
+            if st == 7:  # ESTOP latched → stop keep-alive
+                self._keep_enabled = False
+                break
+            if st in (6, 8) and not prev_bad:
+                # FAULT or LOST: clear require_enable_falling_edge_ in C++
+                self.pub_f64(self.en_pub, 0.0)
+                prev_bad = True
+                time.sleep(0.15)
             self.pub_f64(self.en_pub, 1.0)
+            if st in (4, 5):
+                prev_bad = False
             time.sleep(0.2)
 
     def unlock_plc(self):
@@ -212,7 +257,7 @@ class SmoothSeqRunner(Node):
         if total_len < 0.002:
             return True
 
-        total_time = max(0.8, (total_len / speed_mps) * 1.45)
+        total_time = max(0.4, (total_len / speed_mps) * 1.05)
         dt = 1.0 / STREAM_HZ
         steps = max(2, int(total_time / dt))
 
@@ -227,6 +272,11 @@ class SmoothSeqRunner(Node):
 
         for step in range(1, steps + 1):
             if not rclpy.ok():
+                return False
+            with self._lock:
+                st = self.plc_state
+            if st not in (4, 5):
+                print(f"[ESTOP/ABORT] Aborted at state={st}! Keeping glass gripped.")
                 return False
             tau = step / float(steps)
             s = 10.0 * (tau**3) - 15.0 * (tau**4) + 6.0 * (tau**5)
@@ -249,27 +299,45 @@ class SmoothSeqRunner(Node):
                 time.sleep(sleep_t)
 
         final_pos = pts[-1]
-        t_wait = time.monotonic()
+        final_quat = quats[-1]
+        last_progress_t = time.monotonic()
+        best_err = 999.0
         err = 0.0
-        while time.monotonic() - t_wait < 4.0:
+        while rclpy.ok():
             with self._lock:
+                st = self.plc_state
                 q_now = list(self.q)
                 max_vel = max(abs(v) for v in self.dq)
+            if st not in (4, 5):
+                print(f"[ESTOP/ABORT] PLC state={st} during settle! Keeping glass gripped.")
+                return False
+            self._publish_pose(final_pos, final_quat)
             p_now, _ = fk_tcp(q_now)
             err = float(np.linalg.norm(final_pos - p_now))
             if err <= 0.012 and max_vel < 0.025:
                 print(f"[OK]   {name} completed (final err={err*1000:.1f}mm)")
                 return True
+            if err < best_err - 0.002 or max_vel > 0.02:
+                best_err = min(best_err, err)
+                last_progress_t = time.monotonic()
+            elif time.monotonic() - last_progress_t > 3.0:
+                print(f"[ABORT] {name} stalled (err={err*1000:.1f}mm). Keeping glass gripped!")
+                return False
             time.sleep(0.02)
-
-        print(f"[WARN] {name} settled with err={err*1000:.1f}mm")
-        return True
+        return False
 
 
 def main():
+    global _suction_sock
     rclpy.init()
     node = SmoothSeqRunner()
-    threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
+
+    # Fix #3: SingleThreadedExecutor for clean shutdown
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
+
     try:
         while not node.js_ok and rclpy.ok():
             time.sleep(0.05)
@@ -282,7 +350,7 @@ def main():
                 if not node.execute_smooth_segment(item[1], item[2], item[3]):
                     break
             elif item[0] == "suction":
-                m = Bool(); m.data = item[1]; node.suc_pub.publish(m)
+                m = Bool(); m.data = item[1]; node.suc_pub.publish(m); send_modbus_suction(item[1])
                 print(f"[GRIP] Suction {'ON' if item[1] else 'OFF'}")
                 time.sleep(item[2])
             elif item[0] == "wait":
@@ -293,10 +361,16 @@ def main():
         print("\n[SEQ] Aborted by user.")
     finally:
         node._keep_enabled = False
-        time.sleep(0.05)
+        time.sleep(0.3)  # let keep-alive thread exit its sleep
+        executor.shutdown()
+        spin_thread.join(timeout=1.0)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+        if _suction_sock is not None:
+            try: _suction_sock.close()
+            except Exception: pass
+            _suction_sock = None
 
 
 if __name__ == '__main__':
