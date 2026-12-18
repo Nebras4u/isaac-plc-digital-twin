@@ -1,3 +1,4 @@
+#include <modbus/modbus.h>
 #ifndef ROBOT_SUPERVISED_CONTROL__PLC_BRIDGE_HPP_
 #define ROBOT_SUPERVISED_CONTROL__PLC_BRIDGE_HPP_
 
@@ -41,7 +42,7 @@ private:
   void destroy_client() noexcept;
 
   PlcConfig  cfg_{};
-  uintptr_t  client_{0};          // Snap7 S7Object handle
+  modbus_t * ctx_ = nullptr;
   bool       connected_{false};
   int        backoff_ms_{100};
   Clock::time_point next_attempt_{};
