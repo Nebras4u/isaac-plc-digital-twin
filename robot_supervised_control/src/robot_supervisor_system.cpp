@@ -124,7 +124,7 @@ hardware_interface::CallbackReturn RobotSupervisorSystem::configure_from_info()
   cfg.rt_cpu_core = get_num_param<int>(info_, "rt_cpu_core", 2);
   cfg.period_s = get_num_param<double>(info_, "period_s", 0.020);
   cfg.hb_timeout_s = get_num_param<double>(info_, "hb_timeout_s", 0.100);
-  cfg.cmd_stale_timeout_s = get_num_param<double>(info_, "cmd_stale_timeout_s", 0.100);
+  cfg.cmd_stale_timeout_s = get_num_param<double>(info_, "cmd_stale_timeout_s", 0.04);
   cfg.require_session_echo = require_session_echo_;
   {
     const int n = get_num_param<int>(info_, "max_consecutive_crc_errors", 3);
