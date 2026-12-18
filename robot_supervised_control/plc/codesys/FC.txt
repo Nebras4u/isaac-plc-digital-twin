@@ -1,0 +1,221 @@
+FUNCTION FC_CalcCrc32 : DWORD
+VAR_INPUT
+    Length   : INT;
+    pBuffer  : POINTER TO BYTE;
+    CrcTable : POINTER TO DWORD;
+END_VAR
+VAR
+    i        : INT;
+    dwCrc    : DWORD := 16#FFFFFFFF;
+    byIndex  : BYTE;
+END_VAR
+
+FOR i := 0 TO Length - 1 DO
+    byIndex := DWORD_TO_BYTE(dwCrc XOR BYTE_TO_DWORD(pBuffer[i]));
+    dwCrc := SHR(dwCrc, 8) XOR CrcTable[byIndex];
+END_FOR
+
+FC_CalcCrc32 := dwCrc XOR 16#FFFFFFFF;
+-----
+FUNCTION FC_DecodePlant : BOOL
+VAR_INPUT
+    pBuf : POINTER TO BYTE;
+END_VAR
+VAR_OUTPUT
+    stOut : ST_Plant_To_PLC;
+END_VAR
+VAR
+    i     : INT;
+    off   : INT;
+    ull   : ULINT;
+    pReal : POINTER TO LREAL;
+END_VAR
+
+pReal := ADR(ull);
+FOR i := 0 TO 5 DO
+    off := i * 8;
+    ull := SHL(BYTE_TO_ULINT(pBuf[off]), 56) OR SHL(BYTE_TO_ULINT(pBuf[off+1]), 48) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+2]), 40) OR SHL(BYTE_TO_ULINT(pBuf[off+3]), 32) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+4]), 24) OR SHL(BYTE_TO_ULINT(pBuf[off+5]), 16) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+6]), 8)  OR BYTE_TO_ULINT(pBuf[off+7]);
+    stOut.actual_pos_deg[i] := pReal^;
+
+    off := 48 + (i * 8);
+    ull := SHL(BYTE_TO_ULINT(pBuf[off]), 56) OR SHL(BYTE_TO_ULINT(pBuf[off+1]), 48) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+2]), 40) OR SHL(BYTE_TO_ULINT(pBuf[off+3]), 32) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+4]), 24) OR SHL(BYTE_TO_ULINT(pBuf[off+5]), 16) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+6]), 8)  OR BYTE_TO_ULINT(pBuf[off+7]);
+    stOut.actual_vel_deg_s[i] := pReal^;
+END_FOR;
+
+stOut.plant_heartbeat := SHL(BYTE_TO_UDINT(pBuf[96]), 24) OR SHL(BYTE_TO_UDINT(pBuf[97]), 16) OR SHL(BYTE_TO_UDINT(pBuf[98]), 8) OR BYTE_TO_UDINT(pBuf[99]);
+stOut.plant_flags     := pBuf[100];
+stOut.crc             := SHL(BYTE_TO_DWORD(pBuf[104]), 24) OR SHL(BYTE_TO_DWORD(pBuf[105]), 16) OR SHL(BYTE_TO_DWORD(pBuf[106]), 8) OR BYTE_TO_DWORD(pBuf[107]);
+
+FC_DecodePlant := TRUE;
+-----
+FUNCTION FC_DecodeProposal : BOOL
+VAR_INPUT
+    pBuf : POINTER TO BYTE;
+END_VAR
+VAR_OUTPUT
+    stOut : ST_ROS_Proposal;
+END_VAR
+VAR
+    i     : INT;
+    off   : INT;
+    ull   : ULINT;
+    pReal : POINTER TO LREAL;
+END_VAR
+
+pReal := ADR(ull);
+FOR i := 0 TO 5 DO
+    off := i * 8;
+    ull := SHL(BYTE_TO_ULINT(pBuf[off]), 56) OR SHL(BYTE_TO_ULINT(pBuf[off+1]), 48) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+2]), 40) OR SHL(BYTE_TO_ULINT(pBuf[off+3]), 32) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+4]), 24) OR SHL(BYTE_TO_ULINT(pBuf[off+5]), 16) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+6]), 8)  OR BYTE_TO_ULINT(pBuf[off+7]);
+    stOut.proposed_pos_deg[i] := pReal^;
+END_FOR;
+
+stOut.seq           := SHL(BYTE_TO_UDINT(pBuf[48]), 24) OR SHL(BYTE_TO_UDINT(pBuf[49]), 16) OR SHL(BYTE_TO_UDINT(pBuf[50]), 8) OR BYTE_TO_UDINT(pBuf[51]);
+stOut.proposal_id   := SHL(BYTE_TO_UDINT(pBuf[56]), 24) OR SHL(BYTE_TO_UDINT(pBuf[57]), 16) OR SHL(BYTE_TO_UDINT(pBuf[58]), 8) OR BYTE_TO_UDINT(pBuf[59]);
+stOut.state_request := SHL(BYTE_TO_UINT(pBuf[60]), 8)   OR BYTE_TO_UINT(pBuf[61]);
+stOut.flags         := pBuf[62];
+stOut.version       := BYTE_TO_UINT(pBuf[63]);
+stOut.session_id    := SHL(BYTE_TO_UINT(pBuf[64]), 8)   OR BYTE_TO_UINT(pBuf[65]);
+stOut.crc           := SHL(BYTE_TO_DWORD(pBuf[68]), 24) OR SHL(BYTE_TO_DWORD(pBuf[69]), 16) OR SHL(BYTE_TO_DWORD(pBuf[70]), 8) OR BYTE_TO_DWORD(pBuf[71]);
+
+FC_DecodeProposal := TRUE;
+pReal := ADR(ull);
+FOR i := 0 TO 5 DO
+    off := i * 8;
+    ull := SHL(BYTE_TO_ULINT(pBuf[off]), 56) OR SHL(BYTE_TO_ULINT(pBuf[off+1]), 48) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+2]), 40) OR SHL(BYTE_TO_ULINT(pBuf[off+3]), 32) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+4]), 24) OR SHL(BYTE_TO_ULINT(pBuf[off+5]), 16) OR
+           SHL(BYTE_TO_ULINT(pBuf[off+6]), 8)  OR BYTE_TO_ULINT(pBuf[off+7]);
+    stOut.proposed_pos_deg[i] := pReal^;
+END_FOR;
+
+stOut.seq           := SHL(BYTE_TO_UDINT(pBuf[48]), 24) OR SHL(BYTE_TO_UDINT(pBuf[49]), 16) OR SHL(BYTE_TO_UDINT(pBuf[50]), 8) OR BYTE_TO_UDINT(pBuf[51]);
+stOut.proposal_id   := SHL(BYTE_TO_UDINT(pBuf[56]), 24) OR SHL(BYTE_TO_UDINT(pBuf[57]), 16) OR SHL(BYTE_TO_UDINT(pBuf[58]), 8) OR BYTE_TO_UDINT(pBuf[59]);
+stOut.state_request := SHL(BYTE_TO_UINT(pBuf[60]), 8)   OR BYTE_TO_UINT(pBuf[61]);
+stOut.flags         := pBuf[62];
+stOut.version       := BYTE_TO_UINT(pBuf[63]);
+stOut.session_id    := SHL(BYTE_TO_UINT(pBuf[64]), 8)   OR BYTE_TO_UINT(pBuf[65]);
+stOut.crc           := SHL(BYTE_TO_DWORD(pBuf[68]), 24) OR SHL(BYTE_TO_DWORD(pBuf[69]), 16) OR SHL(BYTE_TO_DWORD(pBuf[70]), 8) OR BYTE_TO_DWORD(pBuf[71]);
+
+FC_DecodeProposal := TRUE;
+-----
+FUNCTION FC_EncodeFeedback : BOOL
+VAR_INPUT
+    stIn     : ST_PLC_Feedback;
+    pBuf     : POINTER TO BYTE;
+    CrcTable : POINTER TO DWORD;
+END_VAR
+VAR
+    i     : INT;
+    off   : INT;
+    ull   : ULINT;
+    udw   : UDINT;
+    dwCrc : DWORD;
+    pUll  : POINTER TO ULINT;
+    pUdw  : POINTER TO UDINT;
+END_VAR
+
+FOR i := 0 TO 5 DO
+    off := i * 8;
+    pUll := ADR(stIn.actual_pos_deg[i]);
+    ull := pUll^;
+    pBuf[off]   := ULINT_TO_BYTE(SHR(ull, 56)); pBuf[off+1] := ULINT_TO_BYTE(SHR(ull, 48));
+    pBuf[off+2] := ULINT_TO_BYTE(SHR(ull, 40)); pBuf[off+3] := ULINT_TO_BYTE(SHR(ull, 32));
+    pBuf[off+4] := ULINT_TO_BYTE(SHR(ull, 24)); pBuf[off+5] := ULINT_TO_BYTE(SHR(ull, 16));
+    pBuf[off+6] := ULINT_TO_BYTE(SHR(ull, 8));  pBuf[off+7] := ULINT_TO_BYTE(ull);
+
+    off := 48 + (i * 8);
+    pUll := ADR(stIn.actual_vel_deg_s[i]);
+    ull := pUll^;
+    pBuf[off]   := ULINT_TO_BYTE(SHR(ull, 56)); pBuf[off+1] := ULINT_TO_BYTE(SHR(ull, 48));
+    pBuf[off+2] := ULINT_TO_BYTE(SHR(ull, 40)); pBuf[off+3] := ULINT_TO_BYTE(SHR(ull, 32));
+    pBuf[off+4] := ULINT_TO_BYTE(SHR(ull, 24)); pBuf[off+5] := ULINT_TO_BYTE(SHR(ull, 16));
+    pBuf[off+6] := ULINT_TO_BYTE(SHR(ull, 8));  pBuf[off+7] := ULINT_TO_BYTE(ull);
+
+    off := 120 + (i * 8);
+    pUll := ADR(stIn.max_step_deg[i]);
+    ull := pUll^;
+    pBuf[off]   := ULINT_TO_BYTE(SHR(ull, 56)); pBuf[off+1] := ULINT_TO_BYTE(SHR(ull, 48));
+    pBuf[off+2] := ULINT_TO_BYTE(SHR(ull, 40)); pBuf[off+3] := ULINT_TO_BYTE(SHR(ull, 32));
+    pBuf[off+4] := ULINT_TO_BYTE(SHR(ull, 24)); pBuf[off+5] := ULINT_TO_BYTE(SHR(ull, 16));
+    pBuf[off+6] := ULINT_TO_BYTE(SHR(ull, 8));  pBuf[off+7] := ULINT_TO_BYTE(ull);
+END_FOR;
+
+pBuf[96]  := UDINT_TO_BYTE(SHR(stIn.plc_heartbeat, 24)); pBuf[97]  := UDINT_TO_BYTE(SHR(stIn.plc_heartbeat, 16));
+pBuf[98]  := UDINT_TO_BYTE(SHR(stIn.plc_heartbeat, 8));  pBuf[99]  := UDINT_TO_BYTE(stIn.plc_heartbeat);
+
+pBuf[100] := WORD_TO_BYTE(SHR(stIn.plc_state, 8));       pBuf[101] := WORD_TO_BYTE(stIn.plc_state);
+pBuf[102] := 0;                                          pBuf[103] := stIn.decision;
+pBuf[104] := WORD_TO_BYTE(SHR(stIn.reject_reason, 8));   pBuf[105] := WORD_TO_BYTE(stIn.reject_reason);
+pBuf[106] := 0;                                          pBuf[107] := 0;
+
+pBuf[108] := UDINT_TO_BYTE(SHR(stIn.ack_proposal_id, 24)); pBuf[109] := UDINT_TO_BYTE(SHR(stIn.ack_proposal_id, 16));
+pBuf[110] := UDINT_TO_BYTE(SHR(stIn.ack_proposal_id, 8));  pBuf[111] := UDINT_TO_BYTE(stIn.ack_proposal_id);
+
+pBuf[112] := UDINT_TO_BYTE(SHR(stIn.ack_seq, 24));       pBuf[113] := UDINT_TO_BYTE(SHR(stIn.ack_seq, 16));
+pBuf[114] := UDINT_TO_BYTE(SHR(stIn.ack_seq, 8));        pBuf[115] := UDINT_TO_BYTE(stIn.ack_seq);
+
+pBuf[116] := stIn.plc_flags;
+pBuf[117] := 2;
+pBuf[118] := UDINT_TO_BYTE(SHR(stIn.session_id, 8));    pBuf[119] := UDINT_TO_BYTE(stIn.session_id);
+
+pUdw := ADR(stIn.max_vel_deg_s);
+udw := pUdw^;
+pBuf[168] := UDINT_TO_BYTE(SHR(udw, 24)); pBuf[169] := UDINT_TO_BYTE(SHR(udw, 16));
+pBuf[170] := UDINT_TO_BYTE(SHR(udw, 8));  pBuf[171] := UDINT_TO_BYTE(udw);
+
+dwCrc := FC_CalcCrc32(Length := 172, pBuffer := pBuf, CrcTable := CrcTable);
+pBuf[172] := DWORD_TO_BYTE(SHR(dwCrc, 24)); pBuf[173] := DWORD_TO_BYTE(SHR(dwCrc, 16));
+pBuf[174] := DWORD_TO_BYTE(SHR(dwCrc, 8));  pBuf[175] := DWORD_TO_BYTE(dwCrc);
+
+FC_EncodeFeedback := TRUE;
+-----
+FUNCTION FC_EncodePlant : BOOL
+VAR_INPUT
+    stIn     : ST_PLC_To_Plant;
+    pBuf     : POINTER TO BYTE;
+    CrcTable : POINTER TO DWORD;
+END_VAR
+VAR
+    i     : INT;
+    off   : INT;
+    ull   : ULINT;
+    dwCrc : DWORD;
+    pUll  : POINTER TO ULINT;
+END_VAR
+
+FOR i := 0 TO 5 DO
+    off := i * 8;
+    pUll := ADR(stIn.approved_pos_deg[i]);
+    ull := pUll^;
+    pBuf[off]   := ULINT_TO_BYTE(SHR(ull, 56)); pBuf[off+1] := ULINT_TO_BYTE(SHR(ull, 48));
+    pBuf[off+2] := ULINT_TO_BYTE(SHR(ull, 40)); pBuf[off+3] := ULINT_TO_BYTE(SHR(ull, 32));
+    pBuf[off+4] := ULINT_TO_BYTE(SHR(ull, 24)); pBuf[off+5] := ULINT_TO_BYTE(SHR(ull, 16));
+    pBuf[off+6] := ULINT_TO_BYTE(SHR(ull, 8));  pBuf[off+7] := ULINT_TO_BYTE(ull);
+END_FOR;
+
+pBuf[48] := UDINT_TO_BYTE(SHR(stIn.plc_heartbeat, 24));
+pBuf[49] := UDINT_TO_BYTE(SHR(stIn.plc_heartbeat, 16));
+pBuf[50] := UDINT_TO_BYTE(SHR(stIn.plc_heartbeat, 8));
+pBuf[51] := UDINT_TO_BYTE(stIn.plc_heartbeat);
+
+pBuf[52] := stIn.plc_flags;
+pBuf[53] := WORD_TO_BYTE(stIn.plc_state);
+pBuf[54] := 0;
+pBuf[55] := 0;
+
+dwCrc := FC_CalcCrc32(Length := 56, pBuffer := pBuf, CrcTable := CrcTable);
+pBuf[56] := DWORD_TO_BYTE(SHR(dwCrc, 24));
+pBuf[57] := DWORD_TO_BYTE(SHR(dwCrc, 16));
+pBuf[58] := DWORD_TO_BYTE(SHR(dwCrc, 8));
+pBuf[59] := DWORD_TO_BYTE(dwCrc);
+
+FC_EncodePlant := TRUE;

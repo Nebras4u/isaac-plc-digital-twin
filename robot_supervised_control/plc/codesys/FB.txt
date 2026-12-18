@@ -1,0 +1,255 @@
+FUNCTION_BLOCK FB_robotSupervisor
+VAR_INPUT
+    bCrcRosIn   : BOOL;
+    bCrcPlantIn : BOOL;
+END_VAR
+VAR_OUTPUT
+    crcTable : ARRAY[0..255] OF DWORD;
+END_VAR
+VAR
+    bInit            : BOOL := FALSE;
+    i                : INT;
+    j                : INT;
+    dwCrc            : DWORD;
+    
+    tick             : UDINT := 0;
+    lastSessionId    : UDINT := 0;
+    lastRosSeq       : UDINT := 0;
+    lastRosTick      : UDINT := 0;
+    rosAlive         : BOOL := FALSE;
+    
+    lastPlantHb      : UDINT := 0;
+    lastPlantTick    : UDINT := 0;
+    plantAlive       : BOOL := FALSE;
+    
+    crcRosOk         : BOOL := FALSE;
+    crcPlantOk       : BOOL := FALSE;
+    
+    rosEnableReq     : BOOL := FALSE;
+    rosEstopReq      : BOOL := FALSE;
+    rosResetReq      : BOOL := FALSE;
+    plantReady       : BOOL := FALSE;
+    plantFault       : BOOL := FALSE;
+    plantHwEstop     : BOOL := FALSE;
+    
+    resetRising      : BOOL := FALSE;
+    prevResetCmd     : BOOL := FALSE;
+    
+    state            : INT := 0;
+    axisEnableLatched: BOOL := FALSE;
+    suctionLatched   : BOOL := FALSE;
+    rejectMask       : WORD := 0;
+    delta            : LREAL := 0.0;
+END_VAR
+
+IF NOT bInit THEN
+    FOR i := 0 TO 255 DO
+        dwCrc := INT_TO_DWORD(i);
+        FOR j := 0 TO 7 DO
+            IF (dwCrc AND 16#00000001) <> 0 THEN
+                dwCrc := 16#EDB88320 XOR SHR(dwCrc, 1);
+            ELSE
+                dwCrc := SHR(dwCrc, 1);
+            END_IF;
+        END_FOR;
+        crcTable[i] := dwCrc;
+    END_FOR;
+    bInit := TRUE;
+END_IF;
+
+tick := tick + 1;
+
+// 2. التحقق من CRC المحسوب على البايتات الخام القادمة من الشبكة
+crcRosOk   := bCrcRosIn AND (GVL_robot.DB_ROS_Proposal.version = 2);
+crcPlantOk := bCrcPlantIn;
+
+// 3. إعادة ضبط تسلسل الجلسة عند كل اتصال جديد ومراقبة نبض ROS
+IF crcRosOk AND (GVL_robot.DB_ROS_Proposal.session_id <> lastSessionId) THEN
+    lastSessionId := GVL_robot.DB_ROS_Proposal.session_id;
+    lastRosSeq := 0;
+END_IF;
+
+IF (GVL_robot.DB_ROS_Proposal.seq <> lastRosSeq) AND crcRosOk THEN
+    lastRosSeq := GVL_robot.DB_ROS_Proposal.seq;
+    lastRosTick := tick;
+    rosAlive := TRUE;
+ELSIF (tick - lastRosTick) > 25 THEN
+    rosAlive := FALSE;
+ELSE
+    rosAlive := TRUE;
+END_IF;
+
+// 4. مراقبة نبض Plant (Isaac Sim)
+IF (GVL_robot.DB_Plant_To_PLC.plant_heartbeat <> lastPlantHb) AND crcPlantOk THEN
+    lastPlantHb := GVL_robot.DB_Plant_To_PLC.plant_heartbeat;
+    lastPlantTick := tick;
+    plantAlive := TRUE;
+ELSIF (tick - lastPlantTick) > 100 THEN
+    plantAlive := FALSE;
+ELSE
+    plantAlive := TRUE;
+END_IF;
+
+// 5. قراءة الإشارات المنطقية (ROS 2 + أزرار WebVisu)
+rosEnableReq := GVL_robot.DB_ROS_Proposal.flags.0 OR GVL_robot.visu_BtnEnable;
+rosEstopReq  := GVL_robot.DB_ROS_Proposal.flags.1 OR GVL_robot.visu_BtnEstop;
+rosResetReq  := (GVL_robot.DB_ROS_Proposal.state_request = 3) OR GVL_robot.DB_ROS_Proposal.flags.3 OR GVL_robot.visu_BtnReset;
+plantReady   := GVL_robot.DB_Plant_To_PLC.plant_flags.0 AND plantAlive;
+plantFault   := GVL_robot.DB_Plant_To_PLC.plant_flags.1 OR NOT plantAlive;
+plantHwEstop := GVL_robot.DB_Plant_To_PLC.plant_flags.3;
+
+resetRising  := (GVL_robot.DB_Config.ResetCmd OR rosResetReq) AND NOT prevResetCmd;
+prevResetCmd := (GVL_robot.DB_Config.ResetCmd OR rosResetReq);
+
+// 6. آلة الحالة الصناعية (State Machine)
+IF rosEstopReq OR plantHwEstop THEN
+    state := 7; // ESTOP فوري
+END_IF;
+
+CASE state OF
+    0:
+        state := 1; // BOOT -> COMM_WAIT
+    1:
+        IF rosAlive THEN
+            state := 2;
+        END_IF;
+    2: // IDLE
+        axisEnableLatched := FALSE;
+        IF NOT rosAlive THEN
+            state := 8;
+        ELSIF plantFault THEN
+            state := 6;
+        ELSIF rosEnableReq AND plantReady THEN
+            state := 3;
+        END_IF;
+    3: // ENABLING
+        axisEnableLatched := TRUE;
+        IF NOT rosEnableReq THEN
+            state := 2;
+        ELSIF plantFault THEN
+            state := 6;
+        ELSIF plantReady THEN
+            state := 4; // READY
+        END_IF;
+    4, 5: // READY / RUNNING
+        axisEnableLatched := TRUE;
+        IF NOT rosEnableReq THEN
+            state := 2;
+        ELSIF plantFault THEN
+            state := 6;
+        ELSIF NOT rosAlive THEN
+            state := 8;
+        END_IF;
+    6: // FAULT
+        axisEnableLatched := FALSE;
+        IF NOT plantFault THEN
+            state := 2;
+        END_IF;
+    7: // ESTOP (Latched)
+        axisEnableLatched := FALSE;
+        IF NOT rosEstopReq AND NOT plantHwEstop AND resetRising THEN
+            state := 2;
+        END_IF;
+    8: // LOST
+        axisEnableLatched := FALSE;
+        IF rosAlive AND (resetRising OR GVL_robot.DB_Config.ResetCmd) THEN
+            state := 2;
+        END_IF;
+END_CASE;
+
+// 7. حساب ميزانية الخطوة القصوى لكل مفصل (80% معامل أمان)
+FOR i := 0 TO 5 DO
+    GVL_robot.DB_PLC_Feedback.max_step_deg[i] := GVL_robot.DB_Config.MaxVelDegPerSec[i] * 0.020 * 0.8;
+END_FOR;
+GVL_robot.DB_PLC_Feedback.max_vel_deg_s := 150.0;
+
+// 8. التحقق من المقترح الهندسي والأمني
+rejectMask := 0;
+IF NOT crcRosOk THEN
+    rejectMask := rejectMask OR 16#0040;
+END_IF;
+IF NOT rosAlive THEN
+    rejectMask := rejectMask OR 16#0020;
+END_IF;
+IF (state <> 4) AND (state <> 5) THEN
+    rejectMask := rejectMask OR 16#0001;
+END_IF;
+IF rosEstopReq OR plantHwEstop THEN
+    rejectMask := rejectMask OR 16#0080;
+END_IF;
+IF plantFault THEN
+    rejectMask := rejectMask OR 16#0100;
+END_IF;
+
+FOR i := 0 TO 5 DO
+    IF (GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] < GVL_robot.DB_Config.SoftLimMin[i]) AND
+       (GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] <= GVL_robot.DB_Plant_To_PLC.actual_pos_deg[i]) THEN
+        rejectMask := rejectMask OR 16#0002;
+    END_IF;
+    IF (GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] > GVL_robot.DB_Config.SoftLimMax[i]) AND
+       (GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] >= GVL_robot.DB_Plant_To_PLC.actual_pos_deg[i]) THEN
+        rejectMask := rejectMask OR 16#0002;
+    END_IF;
+    delta := ABS(GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] - GVL_robot.DB_Plant_To_PLC.actual_pos_deg[i]);
+    IF delta > (GVL_robot.DB_PLC_Feedback.max_step_deg[i] + 0.05) THEN
+        rejectMask := rejectMask OR 16#0004;
+    END_IF;
+END_FOR;
+
+// 9. إصدار القرار وتعبئة الحقول
+IF (rejectMask = 0) AND GVL_robot.DB_ROS_Proposal.flags.2 THEN
+    GVL_robot.DB_PLC_Feedback.decision := 1;
+    GVL_robot.DB_PLC_Feedback.reject_reason := 0;
+    GVL_robot.DB_PLC_Feedback.ack_proposal_id := GVL_robot.DB_ROS_Proposal.proposal_id;
+    GVL_robot.DB_PLC_Feedback.ack_seq := GVL_robot.DB_ROS_Proposal.seq;
+    FOR i := 0 TO 5 DO
+        GVL_robot.DB_PLC_To_Plant.approved_pos_deg[i] := GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i];
+    END_FOR;
+    IF state = 4 THEN
+        state := 5;
+    END_IF;
+ELSE
+    GVL_robot.DB_PLC_Feedback.decision := 2;
+    GVL_robot.DB_PLC_Feedback.reject_reason := rejectMask;
+    IF NOT axisEnableLatched THEN
+        FOR i := 0 TO 5 DO
+            GVL_robot.DB_PLC_To_Plant.approved_pos_deg[i] := GVL_robot.DB_Plant_To_PLC.actual_pos_deg[i];
+        END_FOR;
+    END_IF;
+END_IF;
+
+// 10. منطق الشفط الصناعي الآمن (تحديث مباشر طالما لا يوجد طوارئ E-Stop)
+IF state <> 7 THEN
+    suctionLatched := GVL_robot.visu_BtnSuction OR (GVL_robot.mb_RxRegs[100] > 0);
+END_IF;
+
+IF suctionLatched THEN
+    GVL_robot.mb_TxRegs[128] := 1;
+ELSE
+    GVL_robot.mb_TxRegs[128] := 0;
+END_IF;
+
+// 11. تحديث الحقول المرجعية وحالات الأمان
+GVL_robot.DB_PLC_Feedback.version := 2;
+GVL_robot.DB_PLC_Feedback.session_id := lastSessionId;
+
+FOR i := 0 TO 5 DO
+    GVL_robot.DB_PLC_Feedback.actual_pos_deg[i] := GVL_robot.DB_Plant_To_PLC.actual_pos_deg[i];
+    GVL_robot.DB_PLC_Feedback.actual_vel_deg_s[i] := GVL_robot.DB_Plant_To_PLC.actual_vel_deg_s[i];
+END_FOR;
+
+GVL_robot.DB_PLC_Feedback.plc_state := INT_TO_WORD(state);
+GVL_robot.DB_PLC_Feedback.plc_flags.0 := axisEnableLatched;
+GVL_robot.DB_PLC_Feedback.plc_flags.1 := (state = 7);
+GVL_robot.DB_PLC_Feedback.plc_flags.2 := rosAlive;
+GVL_robot.DB_PLC_Feedback.plc_flags.4 := plantFault;
+GVL_robot.DB_PLC_Feedback.plc_flags.5 := GVL_robot.DB_Plant_To_PLC.plant_flags.2;
+GVL_robot.DB_PLC_Feedback.plc_flags.6 := GVL_robot.DB_Plant_To_PLC.plant_flags.4;
+
+GVL_robot.DB_PLC_To_Plant.plc_flags.0 := axisEnableLatched;
+GVL_robot.DB_PLC_To_Plant.plc_flags.1 := (state = 7);
+GVL_robot.DB_PLC_To_Plant.plc_state := WORD_TO_BYTE(INT_TO_WORD(state));
+
+// 12. تحديث النبض
+GVL_robot.DB_PLC_Feedback.plc_heartbeat := GVL_robot.DB_PLC_Feedback.plc_heartbeat + 1;
+GVL_robot.DB_PLC_To_Plant.plc_heartbeat := GVL_robot.DB_PLC_Feedback.plc_heartbeat;

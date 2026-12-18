@@ -1,0 +1,28 @@
+{attribute 'qualified_only'}
+VAR_GLOBAL
+    DB_ROS_Proposal : ST_ROS_Proposal;
+    DB_Plant_To_PLC : ST_Plant_To_PLC;
+    DB_PLC_Feedback : ST_PLC_Feedback;
+    DB_PLC_To_Plant : ST_PLC_To_Plant;
+    DB_Config       : ST_Config;
+    
+    // سجلات Modbus TCP
+    mb_RxRegs       : ARRAY[0..100] OF WORD; // 0..35 (ROS 2) + 36..99 (Isaac Sim)
+    mb_TxRegs       : ARRAY[0..128] OF WORD; // 0..95 (ROS 2) + 96..127 (Isaac Sim)
+	
+	// 1. متغيرات المراقبة والعرض (Read-Only في الشاشة)
+    visu_StateText      : STRING(20) := 'BOOT';
+    visu_StateColor     : DWORD := 16#FF64748B; // رمادي
+    visu_RosAlive       : BOOL := FALSE;
+    visu_PlantAlive     : BOOL := FALSE;
+    visu_AxisEnabled    : BOOL := FALSE;
+    visu_SuctionActive  : BOOL := FALSE;
+    visu_PlateGripped   : BOOL := FALSE;
+    visu_JointDeg       : ARRAY[0..5] OF LREAL;
+
+    // 2. متغيرات الأزرار وأوامر التحكم من المتصفح (Buttons)
+    visu_BtnReset       : BOOL := FALSE;
+    visu_BtnEnable      : BOOL := FALSE;
+    visu_BtnEstop       : BOOL := FALSE;
+    visu_BtnSuction     : BOOL := FALSE;
+END_VAR

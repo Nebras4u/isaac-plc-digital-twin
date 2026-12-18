@@ -1,0 +1,78 @@
+PROGRAM PRG_robotMain
+VAR
+    fbSupervisor : FB_robotSupervisor;
+    i            : INT;
+    rxBytes      : ARRAY[0..71] OF BYTE;
+    txBytes      : ARRAY[0..191] OF BYTE;
+    rxPlantBytes : ARRAY[0..127] OF BYTE;
+    txPlantBytes : ARRAY[0..63] OF BYTE;
+    bRosCrcOk    : BOOL;
+    bPlantCrcOk  : BOOL;
+	bSuctionLatched : BOOL := FALSE;
+END_VAR
+
+// 1. فك سجلات ROS 2 الواردة (0..35 -> 72 بايت)
+FOR i := 0 TO 35 DO
+    rxBytes[i * 2]     := WORD_TO_BYTE(SHR(GVL_robot.mb_RxRegs[i], 8));
+    rxBytes[i * 2 + 1] := WORD_TO_BYTE(GVL_robot.mb_RxRegs[i] AND 16#00FF);
+END_FOR;
+FC_DecodeProposal(pBuf := ADR(rxBytes), stOut => GVL_robot.DB_ROS_Proposal);
+
+// 2. فك سجلات Isaac Sim الواردة (36..99 -> 128 بايت)
+FOR i := 0 TO 63 DO
+    rxPlantBytes[i * 2]     := WORD_TO_BYTE(SHR(GVL_robot.mb_RxRegs[36 + i], 8));
+    rxPlantBytes[i * 2 + 1] := WORD_TO_BYTE(GVL_robot.mb_RxRegs[36 + i] AND 16#00FF);
+END_FOR;
+FC_DecodePlant(pBuf := ADR(rxPlantBytes), stOut => GVL_robot.DB_Plant_To_PLC);
+
+// 3. التحقق من CRC32 على البايتات الخام قبل تمريرها للمشرف
+bRosCrcOk   := (FC_CalcCrc32(Length := 68,  pBuffer := ADR(rxBytes),      CrcTable := ADR(fbSupervisor.crcTable)) = GVL_robot.DB_ROS_Proposal.crc);
+bPlantCrcOk := (FC_CalcCrc32(Length := 104, pBuffer := ADR(rxPlantBytes), CrcTable := ADR(fbSupervisor.crcTable)) = GVL_robot.DB_Plant_To_PLC.crc);
+
+// 4. تشغيل بلوك الإشراف والأمان المركزي (يدير الحركة والشفط الآمن)
+fbSupervisor(bCrcRosIn := bRosCrcOk, bCrcPlantIn := bPlantCrcOk);
+
+// 5. ترميز وإرسال بيانات ROS 2 (192 بايت -> السجلات 0..95)
+FC_EncodeFeedback(
+    stIn     := GVL_robot.DB_PLC_Feedback,
+    pBuf     := ADR(txBytes),
+    CrcTable := ADR(fbSupervisor.crcTable)
+);
+FOR i := 0 TO 95 DO
+    GVL_robot.mb_TxRegs[i] := SHL(BYTE_TO_WORD(txBytes[i * 2]), 8) OR BYTE_TO_WORD(txBytes[i * 2 + 1]);
+END_FOR;
+
+// 6. ترميز وإرسال بيانات Isaac Sim (64 بايت -> السجلات 96..127)
+FC_EncodePlant(
+    stIn     := GVL_robot.DB_PLC_To_Plant,
+    pBuf     := ADR(txPlantBytes),
+    CrcTable := ADR(fbSupervisor.crcTable)
+);
+FOR i := 0 TO 31 DO
+    GVL_robot.mb_TxRegs[96 + i] := SHL(BYTE_TO_WORD(txPlantBytes[i * 2]), 8) OR BYTE_TO_WORD(txPlantBytes[i * 2 + 1]);
+END_FOR;
+
+// تحديث بيانات العرض للـ WebVisu
+GVL_robot.visu_AxisEnabled   := GVL_robot.DB_PLC_Feedback.plc_flags.0;
+GVL_robot.visu_RosAlive      := GVL_robot.DB_PLC_Feedback.plc_flags.2;
+GVL_robot.visu_PlantAlive    := NOT GVL_robot.DB_PLC_Feedback.plc_flags.4;
+GVL_robot.visu_SuctionActive := (GVL_robot.mb_TxRegs[128] > 0);
+GVL_robot.visu_PlateGripped  := GVL_robot.DB_Plant_To_PLC.plant_flags.4;
+
+FOR i := 0 TO 5 DO
+    GVL_robot.visu_JointDeg[i] := GVL_robot.DB_PLC_Feedback.actual_pos_deg[i];
+END_FOR;
+
+CASE WORD_TO_INT(GVL_robot.DB_PLC_Feedback.plc_state) OF
+    0, 1: GVL_robot.visu_StateText := 'COMM_WAIT';      GVL_robot.visu_StateColor := 16#FFD97706;
+    2:    GVL_robot.visu_StateText := 'IDLE';           GVL_robot.visu_StateColor := 16#FF2563EB;
+    3:    GVL_robot.visu_StateText := 'ENABLING';       GVL_robot.visu_StateColor := 16#FFEAB308;
+    4:    GVL_robot.visu_StateText := 'READY';          GVL_robot.visu_StateColor := 16#FF16A34A;
+    5:    GVL_robot.visu_StateText := 'RUNNING';        GVL_robot.visu_StateColor := 16#FF15803D;
+    6:    GVL_robot.visu_StateText := 'FAULT';          GVL_robot.visu_StateColor := 16#FFEA580C;
+    7:    GVL_robot.visu_StateText := 'E-STOP LATCHED'; GVL_robot.visu_StateColor := 16#FFDC2626;
+    8:    GVL_robot.visu_StateText := 'COMM LOST';      GVL_robot.visu_StateColor := 16#FF991B1B;
+END_CASE;
+------
+Task: Cyclic
+Supervisor_Task_10ms
