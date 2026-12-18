@@ -1,0 +1,67 @@
+TYPE ST_Config :
+STRUCT
+    ResetCmd         : BOOL;
+    MaxVelDegPerSec  : ARRAY[0..5] OF LREAL := [150.0, 150.0, 150.0, 200.0, 200.0, 200.0];
+    SoftLimMin       : ARRAY[0..5] OF LREAL := [-170.0, -120.0, -120.0, -180.0, -120.0, -350.0];
+    SoftLimMax       : ARRAY[0..5] OF LREAL := [170.0, 120.0, 120.0, 180.0, 120.0, 350.0];
+END_STRUCT
+END_TYPE
+
+{attribute 'pack_mode' := '1'}
+TYPE ST_Plant_To_PLC :
+STRUCT
+    plant_heartbeat  : UDINT;
+    plant_flags      : BYTE;
+    reserved         : ARRAY[0..2] OF BYTE;
+    actual_pos_deg   : ARRAY[0..5] OF LREAL;
+    actual_vel_deg_s : ARRAY[0..5] OF LREAL;
+    crc              : DWORD;
+END_STRUCT
+END_TYPE
+
+{attribute 'pack_mode' := '1'}
+TYPE ST_PLC_Feedback :
+STRUCT
+    version          : UINT;
+    plc_state        : WORD;
+    plc_flags        : BYTE;
+    decision         : BYTE;
+    reject_reason    : WORD;
+    session_id       : UDINT;
+    plc_heartbeat    : UDINT;
+    ack_proposal_id  : UDINT;
+    ack_seq          : UDINT;
+    max_vel_deg_s    : REAL;
+    max_step_deg     : ARRAY[0..5] OF LREAL;
+    actual_pos_deg   : ARRAY[0..5] OF LREAL;
+    actual_vel_deg_s : ARRAY[0..5] OF LREAL;
+    crc              : DWORD;
+END_STRUCT
+END_TYPE
+
+{attribute 'pack_mode' := '1'}
+TYPE ST_PLC_To_Plant :
+STRUCT
+    plc_heartbeat    : UDINT;
+    plc_state        : BYTE;
+    plc_flags        : BYTE;
+    reserved         : WORD;
+    approved_pos_deg : ARRAY[0..5] OF LREAL;
+    crc              : DWORD;
+END_STRUCT
+END_TYPE
+
+{attribute 'pack_mode' := '1'}
+TYPE ST_ROS_Proposal :
+STRUCT
+    version          : UINT;
+    session_id       : UDINT;
+    seq              : UDINT;
+    proposal_id      : UDINT;
+    state_request    : UINT;
+    flags            : BYTE;
+    reserved         : BYTE;
+    proposed_pos_deg : ARRAY[0..5] OF LREAL; // 6 * 8 = 48 bytes
+    crc              : DWORD;
+END_STRUCT
+END_TYPE
