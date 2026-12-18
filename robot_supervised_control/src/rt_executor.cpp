@@ -19,7 +19,7 @@ namespace robot_supervised_control
 namespace
 {
 constexpr double kMaxVelMarginFactor = 1.05;
-constexpr double kTrackingTolRad = 0.35;
+constexpr double kTrackingTolRad = 0.05;
 
 bool is_preempt_rt_kernel()
 {
