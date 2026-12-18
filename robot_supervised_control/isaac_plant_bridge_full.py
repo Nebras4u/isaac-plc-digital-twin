@@ -7,7 +7,18 @@ import threading
 import zlib
 import yaml
 import numpy as np
-import socket
+import socket, carb.settings
+_s = carb.settings.get_settings()
+_s.set("/app/runLoops/main/rateLimitEnabled", False)
+_s.set("/app/runLoops/main/rateLimitFrequency", 60)
+_s.set("/app/runLoops/present/rateLimitFrequency", 60)
+_s.set("/persistent/simulation/minFrameRate", 30)
+_s.set("/rtx/post/dlss/execMode", 3)  # 0 = Performance, 3 = Ultra Performance
+_s.set("/rtx/directLighting/sampledLighting/enabled", False)
+_s.set("/rtx/reflections/enabled", False)
+_s.set("/rtx/ambientOcclusion/enabled", False)
+_s.set("/rtx/shadows/enabled", False)           # إطفاء الظلال الثقيلة
+_s.set("/rtx/translucency/enabled", False)      # إطفاء حسابات الشفافية الثقيلة للوح الزجاجي
 
 # ── 0. Cleanup previous run (Script Editor hot-reload guard, fix #4) ──
 for _attr in ("_active_physx_sub", "_active_timeline_sub",
@@ -108,13 +119,13 @@ PLC_PORT = 5020
 DB_FROM_PLC = 37
 DB_TO_PLC = 39
 NUM_JOINTS = 6
-PLC_HB_TIMEOUT_S = 0.08
-TX_RATE_HZ = 100.0
+PLC_HB_TIMEOUT_S = 0.15
+TX_RATE_HZ = 50.0
 PERF_LOG = False
 
 BLOCKING_PLC_STATES = frozenset({6, 7, 8})
 MAX_VEL_DEG_S = np.array([115.0, 115.0, 120.0, 179.0, 172.0, 219.0], dtype=np.float64)
-PHYSICS_STALE_S = 0.100
+PHYSICS_STALE_S = 0.120
 ROBOT_PRIM_PATH = None
 
 SUCTION_CHECK_PERIOD_S = 0.1
@@ -648,7 +659,7 @@ class IsaacPlantBridge:
             t_start = time.monotonic()
             if not self._connected_rx:
                 try:
-                    self._client_rx = self._make_client(timeout=0.012) 
+                    self._client_rx = self._make_client(timeout=0.020) 
                     self._client_rx.connect()
                     self._connected_rx = True
                     backoff_s = 0.05
@@ -766,6 +777,7 @@ suction_mgr = SuctionManager(robot_cfg)
 sim_view = None
 art_view = None
 joint_sensor = None
+cached_full_targets = None
 robot_indices = np.zeros(1, dtype=np.uint32)
 
 _target_rad_buf = np.zeros(NUM_JOINTS, dtype=np.float64)
@@ -775,7 +787,7 @@ _vel_rad_buf = np.zeros(NUM_JOINTS, dtype=np.float64)
 _perf_times = []
 
 def on_physics_step(dt):
-    global sim_view, art_view, joint_sensor
+    global sim_view, art_view, joint_sensor, cached_full_targets
     if PERF_LOG:
         _t0 = time.perf_counter()
 
@@ -783,6 +795,7 @@ def on_physics_step(dt):
         sim_view = tensors.create_simulation_view("numpy")
         if sim_view is None: return
         art_view = sim_view.create_articulation_view(robot_path)
+        cached_full_targets = art_view.get_dof_position_targets().copy()
         try:
             kps = art_view.get_dof_stiffnesses()
             kds = art_view.get_dof_dampings()
@@ -829,10 +842,9 @@ def on_physics_step(dt):
         pos_deg, vel_deg_s, dt, settle_active=settle_active, now=now
     )
 
-    full_targets = art_view.get_dof_position_targets()
     np.multiply(target_deg, DEG2RAD, out=_target_rad_buf)
-    full_targets[0, :NUM_JOINTS] = _target_rad_buf
-    art_view.set_dof_position_targets(full_targets, robot_indices)
+    cached_full_targets[0, :NUM_JOINTS] = _target_rad_buf
+    art_view.set_dof_position_targets(cached_full_targets, robot_indices)
 
     mb_cmd = bool(getattr(plant_bridge, "_mb_suction_cmd", False))
     if mb_cmd != getattr(plant_bridge, "_last_applied_suction", None):
@@ -843,17 +855,33 @@ def on_physics_step(dt):
     if PERF_LOG:
         _perf_times.append(time.perf_counter() - _t0)
         if len(_perf_times) >= 600:
+            import json
             arr = np.array(_perf_times) * 1000.0
-            print(f"[perf] step_ms: mean={arr.mean():.2f} "
-                  f"p95={np.percentile(arr, 95):.2f} max={arr.max():.2f}")
+            stats = {
+                "samples": int(len(arr)),
+                "mean_ms": round(float(np.mean(arr)), 3),
+                "p50_ms":  round(float(np.percentile(arr, 50)), 3),
+                "p90_ms":  round(float(np.percentile(arr, 90)), 3),
+                "p95_ms":  round(float(np.percentile(arr, 95)), 3),
+                "p99_ms":  round(float(np.percentile(arr, 99)), 3),
+                "max_ms":  round(float(np.max(arr)), 3),
+            }
+            print(f"[perf] step_ms: mean={stats['mean_ms']} | P50={stats['p50_ms']} | "
+                  f"P90={stats['p90_ms']} | P95={stats['p95_ms']} | P99={stats['p99_ms']} | max={stats['max_ms']}")
+            try:
+                with open("/workspace/isaac_step_metrics.json", "w") as jf:
+                    json.dump(stats, jf, indent=2)
+            except Exception:
+                pass
             _perf_times.clear()
 
 def on_timeline_event(e):
-    global sim_view, art_view, joint_sensor
+    global sim_view, art_view, joint_sensor, cached_full_targets
     if e.type == int(omni.timeline.TimelineEventType.STOP):
         sim_view = None
         art_view = None
         joint_sensor = None
+        cached_full_targets = None
         suction_mgr.shutdown()
         with plant_bridge._lock:
             plant_bridge._initialized_pos = False
