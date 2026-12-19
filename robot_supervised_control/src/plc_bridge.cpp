@@ -1,7 +1,8 @@
 #include "robot_supervised_control/plc_bridge.hpp"
 
-#include <snap7.h>
+#include <modbus/modbus.h>
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 
@@ -15,8 +16,7 @@ PlcBridge::~PlcBridge()
 
 bool PlcBridge::configure(const PlcConfig & c) noexcept
 {
-  if (c.ip.empty() || c.rack < 0 || c.slot < 0) return false;
-  if (c.db_proposal <= 0 || c.db_feedback <= 0) return false;
+  if (c.ip.empty()) return false;
   if (c.connect_timeout_ms <= 0 || c.recv_timeout_ms <= 0 || c.send_timeout_ms <= 0) return false;
   if (c.reconnect_min_ms <= 0 || c.reconnect_max_ms < c.reconnect_min_ms) return false;
   if (c.proposal_size != 72 || c.feedback_size != 192) return false;
@@ -35,26 +35,23 @@ IoResult PlcBridge::try_connect(Clock::time_point now)
     return r;
   }
 
-  if (client_ == 0) {
-    client_ = Cli_Create();
-    if (client_ == 0) {
+  if (ctx_ == nullptr) {
+    // الاتصال بخادم Modbus TCP في CODESYS على المنفذ 5020
+    ctx_ = modbus_new_tcp(cfg_.ip.c_str(), 5020);
+    if (ctx_ == nullptr) {
       r.status = IoStatus::ConnectFailed;
-      r.error_code = -1;
+      r.error_code = errno;
       schedule_reconnect(now);
       return r;
     }
-    int ping_ms = cfg_.connect_timeout_ms;
-    int recv_ms = cfg_.recv_timeout_ms;
-    int send_ms = cfg_.send_timeout_ms;
-    Cli_SetParam(client_, p_i32_PingTimeout, &ping_ms);
-    Cli_SetParam(client_, p_i32_RecvTimeout, &recv_ms);
-    Cli_SetParam(client_, p_i32_SendTimeout, &send_ms);
+    modbus_set_response_timeout(
+      ctx_, static_cast<uint32_t>(cfg_.recv_timeout_ms / 1000),
+      static_cast<uint32_t>((cfg_.recv_timeout_ms % 1000) * 1000));
   }
 
-  const int res = Cli_ConnectTo(client_, cfg_.ip.c_str(), cfg_.rack, cfg_.slot);
-  if (res != 0) {
+  if (modbus_connect(ctx_) == -1) {
     r.status = IoStatus::ConnectFailed;
-    r.error_code = res;
+    r.error_code = errno;
     destroy_client();
     schedule_reconnect(now);
     return r;
@@ -69,9 +66,9 @@ IoResult PlcBridge::try_connect(Clock::time_point now)
 
 void PlcBridge::disconnect() noexcept
 {
-  if (client_ != 0) {
+  if (ctx_ != nullptr) {
     if (connected_) {
-      Cli_Disconnect(client_);
+      modbus_close(ctx_);
     }
     destroy_client();
   }
@@ -80,9 +77,9 @@ void PlcBridge::disconnect() noexcept
 
 void PlcBridge::destroy_client() noexcept
 {
-  if (client_ != 0) {
-    Cli_Destroy(&client_);
-    client_ = 0;
+  if (ctx_ != nullptr) {
+    modbus_free(ctx_);
+    ctx_ = nullptr;
   }
 }
 
@@ -96,8 +93,8 @@ void PlcBridge::teardown_on_io_error() noexcept
 {
   connected_ = false;
   io_error_count_.fetch_add(1, std::memory_order_relaxed);
-  if (client_ != 0) {
-    Cli_Disconnect(client_);
+  if (ctx_ != nullptr) {
+    modbus_close(ctx_);
     destroy_client();
   }
   schedule_reconnect(Clock::now());
@@ -115,12 +112,19 @@ IoResult PlcBridge::read_feedback(uint8_t * buf, size_t len)
     return r;
   }
 
-  const int res = Cli_DBRead(client_, cfg_.db_feedback, 0, static_cast<int>(len), buf);
-  if (res != 0) {
+  // قراءة 96 سجل Input Registers (= 192 بايت Big-Endian)
+  uint16_t regs[96];
+  const int rc = modbus_read_input_registers(ctx_, 0, 96, regs);
+  if (rc != 96) {
     r.status = IoStatus::ReadFailed;
-    r.error_code = res;
+    r.error_code = errno;
     teardown_on_io_error();
     return r;
+  }
+
+  for (size_t i = 0; i < 96; ++i) {
+    buf[i * 2]     = static_cast<uint8_t>((regs[i] >> 8) & 0xFF);
+    buf[i * 2 + 1] = static_cast<uint8_t>(regs[i] & 0xFF);
   }
   return r;
 }
@@ -137,11 +141,17 @@ IoResult PlcBridge::write_proposal(const uint8_t * buf, size_t len)
     return r;
   }
 
-  const int res = Cli_DBWrite(
-    client_, cfg_.db_proposal, 0, static_cast<int>(len), const_cast<uint8_t *>(buf));
-  if (res != 0) {
+  // تحويل 72 بايت Big-Endian إلى 36 سجل Holding Registers وإرسالها
+  uint16_t regs[36];
+  for (size_t i = 0; i < 36; ++i) {
+    regs[i] = static_cast<uint16_t>(
+      (static_cast<uint16_t>(buf[i * 2]) << 8) | static_cast<uint16_t>(buf[i * 2 + 1]));
+  }
+
+  const int rc = modbus_write_registers(ctx_, 0, 36, regs);
+  if (rc != 36) {
     r.status = IoStatus::WriteFailed;
-    r.error_code = res;
+    r.error_code = errno;
     teardown_on_io_error();
     return r;
   }
@@ -155,8 +165,7 @@ void PlcBridge::error_text(int code, char * buf, size_t cap) const noexcept
     std::snprintf(buf, cap, "OK");
     return;
   }
-  Cli_ErrorText(code, buf, static_cast<int>(cap - 1));
-  buf[cap - 1] = '\0';
+  std::snprintf(buf, cap, "%s", modbus_strerror(code));
 }
 
 }  // namespace robot_supervised_control
