@@ -56,9 +56,9 @@ controller_interface::CallbackReturn RobotCartesianRtController::on_init()
     auto_declare<std::vector<std::string>>(
       "joints", {"joint_a1", "joint_a2", "joint_a3", "joint_a4", "joint_a5", "joint_a6"});
     auto_declare<double>("tool_offset_x_m", 0.195);
-    auto_declare<std::vector<double>>("max_velocity_rad_s", {1.2, 1.1, 1.1, 1.8, 1.8, 2.2});
-    auto_declare<std::vector<double>>("max_acceleration_rad_s2", {2.5, 2.2, 2.2, 3.5, 3.5, 4.5});
-    auto_declare<std::vector<double>>("max_jerk_rad_s3", {12.0, 10.0, 10.0, 18.0, 18.0, 22.0});
+    auto_declare<std::vector<double>>("max_velocity_rad_s", {2.0, 2.0, 2.1, 3.1, 3.0, 3.8});
+    auto_declare<std::vector<double>>("max_acceleration_rad_s2", {5.0, 5.0, 5.0, 8.0, 8.0, 10.0});
+    auto_declare<std::vector<double>>("max_jerk_rad_s3", {25.0, 25.0, 25.0, 40.0, 40.0, 50.0});
     // Joint limits must match the supervisor's soft limits and the PLC's limits.
     auto_declare<std::vector<double>>("joint_min_deg", {-185.0, -155.0, -120.0, -350.0, -125.0, -350.0});
     auto_declare<std::vector<double>>("joint_max_deg", {185.0, 35.0, 160.0, 350.0, 125.0, 350.0});
