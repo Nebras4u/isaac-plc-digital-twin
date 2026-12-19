@@ -8,7 +8,8 @@ VAR
     txPlantBytes : ARRAY[0..63] OF BYTE;
     bRosCrcOk    : BOOL;
     bPlantCrcOk  : BOOL;
-	bSuctionLatched : BOOL := FALSE;
+    stRosRaw     : ST_ROS_Proposal;
+    stPlantRaw   : ST_Plant_To_PLC;
 END_VAR
 
 // 1. فك سجلات ROS 2 الواردة (0..35 -> 72 بايت)
@@ -16,18 +17,25 @@ FOR i := 0 TO 35 DO
     rxBytes[i * 2]     := WORD_TO_BYTE(SHR(GVL_robot.mb_RxRegs[i], 8));
     rxBytes[i * 2 + 1] := WORD_TO_BYTE(GVL_robot.mb_RxRegs[i] AND 16#00FF);
 END_FOR;
-FC_DecodeProposal(pBuf := ADR(rxBytes), stOut => GVL_robot.DB_ROS_Proposal);
+FC_DecodeProposal(pBuf := ADR(rxBytes), stOut => stRosRaw);
 
 // 2. فك سجلات Isaac Sim الواردة (36..99 -> 128 بايت)
 FOR i := 0 TO 63 DO
     rxPlantBytes[i * 2]     := WORD_TO_BYTE(SHR(GVL_robot.mb_RxRegs[36 + i], 8));
     rxPlantBytes[i * 2 + 1] := WORD_TO_BYTE(GVL_robot.mb_RxRegs[36 + i] AND 16#00FF);
 END_FOR;
-FC_DecodePlant(pBuf := ADR(rxPlantBytes), stOut => GVL_robot.DB_Plant_To_PLC);
+FC_DecodePlant(pBuf := ADR(rxPlantBytes), stOut => stPlantRaw);
 
-// 3. التحقق من CRC32 على البايتات الخام قبل تمريرها للمشرف
-bRosCrcOk   := (FC_CalcCrc32(Length := 68,  pBuffer := ADR(rxBytes),      CrcTable := ADR(fbSupervisor.crcTable)) = GVL_robot.DB_ROS_Proposal.crc);
-bPlantCrcOk := (FC_CalcCrc32(Length := 104, pBuffer := ADR(rxPlantBytes), CrcTable := ADR(fbSupervisor.crcTable)) = GVL_robot.DB_Plant_To_PLC.crc);
+// 3. التحقق من CRC32 على البايتات الخام، ثم نسخ الإطار السليم فقط إلى GVL
+bRosCrcOk   := (FC_CalcCrc32(Length := 68,  pBuffer := ADR(rxBytes),      CrcTable := ADR(fbSupervisor.crcTable)) = stRosRaw.crc);
+bPlantCrcOk := (FC_CalcCrc32(Length := 104, pBuffer := ADR(rxPlantBytes), CrcTable := ADR(fbSupervisor.crcTable)) = stPlantRaw.crc);
+
+IF bRosCrcOk THEN
+    GVL_robot.DB_ROS_Proposal := stRosRaw;
+END_IF;
+IF bPlantCrcOk THEN
+    GVL_robot.DB_Plant_To_PLC := stPlantRaw;
+END_IF;
 
 // 4. تشغيل بلوك الإشراف والأمان المركزي (يدير الحركة والشفط الآمن)
 fbSupervisor(bCrcRosIn := bRosCrcOk, bCrcPlantIn := bPlantCrcOk);

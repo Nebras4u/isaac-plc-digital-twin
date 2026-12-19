@@ -87,25 +87,6 @@ stOut.session_id    := SHL(BYTE_TO_UINT(pBuf[64]), 8)   OR BYTE_TO_UINT(pBuf[65]
 stOut.crc           := SHL(BYTE_TO_DWORD(pBuf[68]), 24) OR SHL(BYTE_TO_DWORD(pBuf[69]), 16) OR SHL(BYTE_TO_DWORD(pBuf[70]), 8) OR BYTE_TO_DWORD(pBuf[71]);
 
 FC_DecodeProposal := TRUE;
-pReal := ADR(ull);
-FOR i := 0 TO 5 DO
-    off := i * 8;
-    ull := SHL(BYTE_TO_ULINT(pBuf[off]), 56) OR SHL(BYTE_TO_ULINT(pBuf[off+1]), 48) OR
-           SHL(BYTE_TO_ULINT(pBuf[off+2]), 40) OR SHL(BYTE_TO_ULINT(pBuf[off+3]), 32) OR
-           SHL(BYTE_TO_ULINT(pBuf[off+4]), 24) OR SHL(BYTE_TO_ULINT(pBuf[off+5]), 16) OR
-           SHL(BYTE_TO_ULINT(pBuf[off+6]), 8)  OR BYTE_TO_ULINT(pBuf[off+7]);
-    stOut.proposed_pos_deg[i] := pReal^;
-END_FOR;
-
-stOut.seq           := SHL(BYTE_TO_UDINT(pBuf[48]), 24) OR SHL(BYTE_TO_UDINT(pBuf[49]), 16) OR SHL(BYTE_TO_UDINT(pBuf[50]), 8) OR BYTE_TO_UDINT(pBuf[51]);
-stOut.proposal_id   := SHL(BYTE_TO_UDINT(pBuf[56]), 24) OR SHL(BYTE_TO_UDINT(pBuf[57]), 16) OR SHL(BYTE_TO_UDINT(pBuf[58]), 8) OR BYTE_TO_UDINT(pBuf[59]);
-stOut.state_request := SHL(BYTE_TO_UINT(pBuf[60]), 8)   OR BYTE_TO_UINT(pBuf[61]);
-stOut.flags         := pBuf[62];
-stOut.version       := BYTE_TO_UINT(pBuf[63]);
-stOut.session_id    := SHL(BYTE_TO_UINT(pBuf[64]), 8)   OR BYTE_TO_UINT(pBuf[65]);
-stOut.crc           := SHL(BYTE_TO_DWORD(pBuf[68]), 24) OR SHL(BYTE_TO_DWORD(pBuf[69]), 16) OR SHL(BYTE_TO_DWORD(pBuf[70]), 8) OR BYTE_TO_DWORD(pBuf[71]);
-
-FC_DecodeProposal := TRUE;
 -----
 FUNCTION FC_EncodeFeedback : BOOL
 VAR_INPUT

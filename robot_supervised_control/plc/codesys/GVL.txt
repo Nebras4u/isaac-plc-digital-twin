@@ -4,15 +4,24 @@ VAR_GLOBAL
     DB_Plant_To_PLC : ST_Plant_To_PLC;
     DB_PLC_Feedback : ST_PLC_Feedback;
     DB_PLC_To_Plant : ST_PLC_To_Plant;
+
+    // (16) Retain across power cycles. Write protection is enforced by
+    //      NOT exposing these fields to Modbus or WebVisu, plus runtime
+    //      CRC check in FB_robotSupervisor (see visu_CfgTampered).
+    {attribute 'retain'}
     DB_Config       : ST_Config;
-    
+
+    // Reset command — moved out of ST_Config (it is a command, not config).
+    // Any WebVisu/HMI/debugger writer must use GVL_robot.ResetCmd now.
+    ResetCmd        : BOOL := FALSE;
+
     // سجلات Modbus TCP
     mb_RxRegs       : ARRAY[0..100] OF WORD; // 0..35 (ROS 2) + 36..99 (Isaac Sim)
     mb_TxRegs       : ARRAY[0..128] OF WORD; // 0..95 (ROS 2) + 96..127 (Isaac Sim)
-	
-	// 1. متغيرات المراقبة والعرض (Read-Only في الشاشة)
+
+    // 1. متغيرات المراقبة والعرض (Read-Only في الشاشة)
     visu_StateText      : STRING(20) := 'BOOT';
-    visu_StateColor     : DWORD := 16#FF64748B; // رمادي
+    visu_StateColor     : DWORD := 16#FF64748B;
     visu_RosAlive       : BOOL := FALSE;
     visu_PlantAlive     : BOOL := FALSE;
     visu_AxisEnabled    : BOOL := FALSE;
@@ -20,7 +29,21 @@ VAR_GLOBAL
     visu_PlateGripped   : BOOL := FALSE;
     visu_JointDeg       : ARRAY[0..5] OF LREAL;
 
+    // (15) Diagnostic counters — read-only in visu
+    visu_CntCrcErrRos   : UDINT := 0;
+    visu_CntCrcErrPlant : UDINT := 0;
+    visu_CntStaleFrames : UDINT := 0;
+    visu_CntRejected    : UDINT := 0;
+    visu_CntAccepted    : UDINT := 0;
+    visu_CntFaultEvents : UDINT := 0;
+    visu_CntEstopEvents : UDINT := 0;
+
+    // (16) Runtime config tamper flag
+    visu_CfgTampered    : BOOL  := FALSE;
+
     // 2. متغيرات الأزرار وأوامر التحكم من المتصفح (Buttons)
+    // NOTE: WebVisu buttons are NOT authenticated (see safety review).
+    //       Production requires user-level auth on the HMI.
     visu_BtnReset       : BOOL := FALSE;
     visu_BtnEnable      : BOOL := FALSE;
     visu_BtnEstop       : BOOL := FALSE;

@@ -1,9 +1,20 @@
 TYPE ST_Config :
 STRUCT
-    ResetCmd         : BOOL;
     MaxVelDegPerSec  : ARRAY[0..5] OF LREAL := [150.0, 150.0, 150.0, 200.0, 200.0, 200.0];
-    SoftLimMin       : ARRAY[0..5] OF LREAL := [-170.0, -120.0, -120.0, -180.0, -120.0, -350.0];
-    SoftLimMax       : ARRAY[0..5] OF LREAL := [170.0, 120.0, 120.0, 180.0, 120.0, 350.0];
+    // MUST be identical to controllers.yaml (joint_min/max_deg) and the supervisor
+    // soft_min_deg/soft_max_deg in the xacro. The supervisor clamps to these values,
+    // so a narrower PLC range would reject targets that ROS considers legal.
+    //                                   a1      a2      a3      a4      a5      a6
+    SoftLimMin       : ARRAY[0..5] OF LREAL := [-185.0, -155.0, -120.0, -350.0, -125.0, -350.0];
+    SoftLimMax       : ARRAY[0..5] OF LREAL := [ 185.0,   35.0,  160.0,  350.0,  125.0,  350.0];
+    // Following error: |approved - actual| above this for FollowErrTicks consecutive
+    // PLC cycles while enabled -> FAULT. PLACEHOLDER values: tune on the real axis.
+    MaxFollowErrDeg  : ARRAY[0..5] OF LREAL := [10.0, 10.0, 10.0, 10.0, 10.0, 10.0];
+    FollowErrTicks   : UDINT := 20;   // 20 cycles x 10 ms = 200 ms
+    // Step-budget parameters (supervisor computes max_step_deg from these)
+    TaskDtS          : LREAL := 0.020;   // task period in seconds (10 ms task)
+    StepMarginFactor : LREAL := 0.8;     // max_step = max_vel * TaskDtS * StepMarginFactor
+    StepToleranceDeg : LREAL := 0.05;    // soft-limit/step tolerance in degrees
 END_STRUCT
 END_TYPE
 

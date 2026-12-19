@@ -1,3 +1,4 @@
+{attribute 'linkalways'}
 FUNCTION_BLOCK FB_robotSupervisor
 VAR_INPUT
     bCrcRosIn   : BOOL;
@@ -24,22 +25,55 @@ VAR
     
     crcRosOk         : BOOL := FALSE;
     crcPlantOk       : BOOL := FALSE;
+
+    // Replay protection and re-sync (fixes 4 and 14)
+    seqDiff          : UDINT := 0;
+    seqNewer         : BOOL := FALSE;
+    seqStale         : BOOL := FALSE;
+    resyncSeq        : UDINT := 0;
+    resyncCnt        : UINT := 0;
+    rosFlagsValid    : BOOL := FALSE;
     
     rosEnableReq     : BOOL := FALSE;
     rosEstopReq      : BOOL := FALSE;
     rosResetReq      : BOOL := FALSE;
     plantReady       : BOOL := FALSE;
+    plantHomed       : BOOL := FALSE;
+    plantDataBad     : BOOL := FALSE;
     plantFault       : BOOL := FALSE;
     plantHwEstop     : BOOL := FALSE;
+
+    // Following error supervision (fix 12)
+    followErrNow     : BOOL := FALSE;
+    followErrFault   : BOOL := FALSE;
+    followErrCnt     : UDINT := 0;
     
     resetRising      : BOOL := FALSE;
     prevResetCmd     : BOOL := FALSE;
     
     state            : INT := 0;
+    prevState        : INT := 0;   // (new) for event counters
     axisEnableLatched: BOOL := FALSE;
     suctionLatched   : BOOL := FALSE;
     rejectMask       : WORD := 0;
     delta            : LREAL := 0.0;
+
+    // Velocity / finite-value checks (fix 5)
+    minVel           : LREAL := 0.0;
+    pBits            : POINTER TO ULINT;
+
+    // (15) Diagnostic counters
+    cntCrcErrRos     : UDINT := 0;
+    cntCrcErrPlant   : UDINT := 0;
+    cntStaleFrames   : UDINT := 0;
+    cntRejected      : UDINT := 0;
+    cntAccepted      : UDINT := 0;
+    cntFaultEvents   : UDINT := 0;
+    cntEstopEvents   : UDINT := 0;
+
+    // (16) Config integrity baseline
+    cfgCrcBaseline   : DWORD := 0;
+    cfgCrcInit       : BOOL  := FALSE;
 END_VAR
 
 IF NOT bInit THEN
@@ -59,61 +93,129 @@ END_IF;
 
 tick := tick + 1;
 
-// 2. التحقق من CRC المحسوب على البايتات الخام القادمة من الشبكة
+// 2. CRC check + (15) counters
 crcRosOk   := bCrcRosIn AND (GVL_robot.DB_ROS_Proposal.version = 2);
 crcPlantOk := bCrcPlantIn;
+IF NOT bCrcRosIn   THEN cntCrcErrRos   := cntCrcErrRos   + 1; END_IF;
+IF NOT bCrcPlantIn THEN cntCrcErrPlant := cntCrcErrPlant + 1; END_IF;
 
-// 3. إعادة ضبط تسلسل الجلسة عند كل اتصال جديد ومراقبة نبض ROS
+// 3. Session + sequence
 IF crcRosOk AND (GVL_robot.DB_ROS_Proposal.session_id <> lastSessionId) THEN
     lastSessionId := GVL_robot.DB_ROS_Proposal.session_id;
-    lastRosSeq := 0;
+    lastRosSeq    := 0;
+    resyncCnt     := 0;
 END_IF;
 
-IF (GVL_robot.DB_ROS_Proposal.seq <> lastRosSeq) AND crcRosOk THEN
-    lastRosSeq := GVL_robot.DB_ROS_Proposal.seq;
+seqDiff := GVL_robot.DB_ROS_Proposal.seq - lastRosSeq;
+
+// Re-sync (fix 14): only after 3 distinct, increasing seq values while dead.
+IF crcRosOk AND (NOT rosAlive) AND (seqDiff >= 16#80000000) THEN
+    IF resyncCnt = 0 THEN
+        resyncSeq := GVL_robot.DB_ROS_Proposal.seq;
+        resyncCnt := 1;
+    ELSIF GVL_robot.DB_ROS_Proposal.seq <> resyncSeq THEN
+        IF (GVL_robot.DB_ROS_Proposal.seq - resyncSeq) < 16#80000000 THEN
+            resyncSeq := GVL_robot.DB_ROS_Proposal.seq;
+            resyncCnt := resyncCnt + 1;
+        ELSE
+            resyncSeq := GVL_robot.DB_ROS_Proposal.seq;
+            resyncCnt := 1;
+        END_IF;
+    END_IF;
+    IF resyncCnt >= 3 THEN
+        lastRosSeq := resyncSeq - 1;
+        resyncCnt  := 0;
+        seqDiff    := GVL_robot.DB_ROS_Proposal.seq - lastRosSeq;
+    END_IF;
+ELSIF seqDiff < 16#80000000 THEN
+    resyncCnt := 0;
+END_IF;
+
+seqNewer := crcRosOk AND (seqDiff <> 0) AND (seqDiff < 16#80000000);
+seqStale := crcRosOk AND (seqDiff >= 16#80000000);
+IF seqStale THEN cntStaleFrames := cntStaleFrames + 1; END_IF;
+
+rosFlagsValid := crcRosOk AND NOT seqStale;
+
+// ROS heartbeat: 25 ticks = 250 ms
+IF seqNewer THEN
+    lastRosSeq  := GVL_robot.DB_ROS_Proposal.seq;
     lastRosTick := tick;
-    rosAlive := TRUE;
+    rosAlive    := TRUE;
 ELSIF (tick - lastRosTick) > 25 THEN
     rosAlive := FALSE;
-ELSE
-    rosAlive := TRUE;
 END_IF;
 
-// 4. مراقبة نبض Plant (Isaac Sim)
+// 4. Plant heartbeat: 100 ticks = 1 s
 IF (GVL_robot.DB_Plant_To_PLC.plant_heartbeat <> lastPlantHb) AND crcPlantOk THEN
-    lastPlantHb := GVL_robot.DB_Plant_To_PLC.plant_heartbeat;
+    lastPlantHb   := GVL_robot.DB_Plant_To_PLC.plant_heartbeat;
     lastPlantTick := tick;
-    plantAlive := TRUE;
+    plantAlive    := TRUE;
 ELSIF (tick - lastPlantTick) > 100 THEN
     plantAlive := FALSE;
-ELSE
-    plantAlive := TRUE;
 END_IF;
 
-// 5. قراءة الإشارات المنطقية (ROS 2 + أزرار WebVisu)
-rosEnableReq := GVL_robot.DB_ROS_Proposal.flags.0 OR GVL_robot.visu_BtnEnable;
+// Plant data must be finite (fix 10)
+plantDataBad := FALSE;
+FOR i := 0 TO 5 DO
+    pBits := ADR(GVL_robot.DB_Plant_To_PLC.actual_pos_deg[i]);
+    IF (pBits^ AND 16#7FF0000000000000) = 16#7FF0000000000000 THEN
+        plantDataBad := TRUE;
+    END_IF;
+    pBits := ADR(GVL_robot.DB_Plant_To_PLC.actual_vel_deg_s[i]);
+    IF (pBits^ AND 16#7FF0000000000000) = 16#7FF0000000000000 THEN
+        plantDataBad := TRUE;
+    END_IF;
+END_FOR;
+
+// 5. Logical inputs
+rosEnableReq := (GVL_robot.DB_ROS_Proposal.flags.0 AND rosFlagsValid) OR GVL_robot.visu_BtnEnable;
 rosEstopReq  := GVL_robot.DB_ROS_Proposal.flags.1 OR GVL_robot.visu_BtnEstop;
-rosResetReq  := (GVL_robot.DB_ROS_Proposal.state_request = 3) OR GVL_robot.DB_ROS_Proposal.flags.3 OR GVL_robot.visu_BtnReset;
-plantReady   := GVL_robot.DB_Plant_To_PLC.plant_flags.0 AND plantAlive;
-plantFault   := GVL_robot.DB_Plant_To_PLC.plant_flags.1 OR NOT plantAlive;
+rosResetReq  := (((GVL_robot.DB_ROS_Proposal.state_request = 3) OR GVL_robot.DB_ROS_Proposal.flags.3) AND rosFlagsValid)
+                OR GVL_robot.visu_BtnReset;
+plantHomed   := GVL_robot.DB_Plant_To_PLC.plant_flags.2 AND plantAlive;   // (new) AND plantAlive
+plantReady   := GVL_robot.DB_Plant_To_PLC.plant_flags.0 AND plantAlive AND plantHomed;
+plantFault   := GVL_robot.DB_Plant_To_PLC.plant_flags.1 OR NOT plantAlive OR plantDataBad;
 plantHwEstop := GVL_robot.DB_Plant_To_PLC.plant_flags.3;
 
-resetRising  := (GVL_robot.DB_Config.ResetCmd OR rosResetReq) AND NOT prevResetCmd;
-prevResetCmd := (GVL_robot.DB_Config.ResetCmd OR rosResetReq);
+// (new) ResetCmd moved to GVL — no more DB_Config.ResetCmd
+resetRising  := (GVL_robot.ResetCmd OR rosResetReq) AND NOT prevResetCmd;
+prevResetCmd := (GVL_robot.ResetCmd OR rosResetReq);
 
-// 6. آلة الحالة الصناعية (State Machine)
+// Following error (fix 12): debounced, transitions to FAULT
+followErrNow := FALSE;
+IF axisEnableLatched AND ((state = 4) OR (state = 5)) THEN
+    FOR i := 0 TO 5 DO
+        IF ABS(GVL_robot.DB_PLC_To_Plant.approved_pos_deg[i] - GVL_robot.DB_Plant_To_PLC.actual_pos_deg[i])
+           > GVL_robot.DB_Config.MaxFollowErrDeg[i] THEN
+            followErrNow := TRUE;
+        END_IF;
+    END_FOR;
+END_IF;
+IF followErrNow THEN
+    IF followErrCnt < 16#FFFFFFFF THEN
+        followErrCnt := followErrCnt + 1;
+    END_IF;
+ELSE
+    followErrCnt := 0;
+END_IF;
+followErrFault := (followErrCnt > 0) AND (followErrCnt >= GVL_robot.DB_Config.FollowErrTicks);
+
+// 6. State machine
+prevState := state;
+
 IF rosEstopReq OR plantHwEstop THEN
-    state := 7; // ESTOP فوري
+    state := 7;
 END_IF;
 
 CASE state OF
     0:
-        state := 1; // BOOT -> COMM_WAIT
+        state := 1;
     1:
-        IF rosAlive THEN
+        IF rosAlive AND plantAlive THEN
             state := 2;
         END_IF;
-    2: // IDLE
+    2:
         axisEnableLatched := FALSE;
         IF NOT rosAlive THEN
             state := 8;
@@ -122,53 +224,65 @@ CASE state OF
         ELSIF rosEnableReq AND plantReady THEN
             state := 3;
         END_IF;
-    3: // ENABLING
+    3:
         axisEnableLatched := TRUE;
         IF NOT rosEnableReq THEN
             state := 2;
         ELSIF plantFault THEN
             state := 6;
         ELSIF plantReady THEN
-            state := 4; // READY
+            state := 4;
         END_IF;
-    4, 5: // READY / RUNNING
+    4, 5:
         axisEnableLatched := TRUE;
         IF NOT rosEnableReq THEN
             state := 2;
         ELSIF plantFault THEN
             state := 6;
+        ELSIF (NOT plantHomed) OR followErrFault THEN
+            state := 6;
         ELSIF NOT rosAlive THEN
             state := 8;
         END_IF;
-    6: // FAULT
+    6:
         axisEnableLatched := FALSE;
-        IF NOT plantFault THEN
+        IF (NOT plantFault) AND resetRising THEN
             state := 2;
         END_IF;
-    7: // ESTOP (Latched)
+    7:
         axisEnableLatched := FALSE;
         IF NOT rosEstopReq AND NOT plantHwEstop AND resetRising THEN
             state := 2;
         END_IF;
-    8: // LOST
+    8:
         axisEnableLatched := FALSE;
-        IF rosAlive AND (resetRising OR GVL_robot.DB_Config.ResetCmd) THEN
+        IF rosAlive AND (resetRising OR GVL_robot.ResetCmd) THEN
             state := 2;
         END_IF;
 END_CASE;
 
-// 7. حساب ميزانية الخطوة القصوى لكل مفصل (80% معامل أمان)
-FOR i := 0 TO 5 DO
-    GVL_robot.DB_PLC_Feedback.max_step_deg[i] := GVL_robot.DB_Config.MaxVelDegPerSec[i] * 0.020 * 0.8;
-END_FOR;
-GVL_robot.DB_PLC_Feedback.max_vel_deg_s := 150.0;
+// (15) Event counters
+IF (state = 6) AND (prevState <> 6) THEN cntFaultEvents := cntFaultEvents + 1; END_IF;
+IF (state = 7) AND (prevState <> 7) THEN cntEstopEvents := cntEstopEvents + 1; END_IF;
 
-// 8. التحقق من المقترح الهندسي والأمني
+// 7. Step budget (uses Config.TaskDtS and Config.StepMarginFactor)
+minVel := GVL_robot.DB_Config.MaxVelDegPerSec[0];
+FOR i := 0 TO 5 DO
+    GVL_robot.DB_PLC_Feedback.max_step_deg[i] := GVL_robot.DB_Config.MaxVelDegPerSec[i]
+                                                  * GVL_robot.DB_Config.TaskDtS
+                                                  * GVL_robot.DB_Config.StepMarginFactor;
+    IF GVL_robot.DB_Config.MaxVelDegPerSec[i] < minVel THEN
+        minVel := GVL_robot.DB_Config.MaxVelDegPerSec[i];
+    END_IF;
+END_FOR;
+GVL_robot.DB_PLC_Feedback.max_vel_deg_s := LREAL_TO_REAL(minVel);
+
+// 8. Proposal validation
 rejectMask := 0;
 IF NOT crcRosOk THEN
     rejectMask := rejectMask OR 16#0040;
 END_IF;
-IF NOT rosAlive THEN
+IF seqStale THEN
     rejectMask := rejectMask OR 16#0020;
 END_IF;
 IF (state <> 4) AND (state <> 5) THEN
@@ -180,23 +294,36 @@ END_IF;
 IF plantFault THEN
     rejectMask := rejectMask OR 16#0100;
 END_IF;
+IF followErrFault THEN
+    rejectMask := rejectMask OR 16#0200;
+END_IF;
 
 FOR i := 0 TO 5 DO
-    IF (GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] < GVL_robot.DB_Config.SoftLimMin[i]) AND
+    pBits := ADR(GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i]);
+    IF (pBits^ AND 16#7FF0000000000000) = 16#7FF0000000000000 THEN
+        rejectMask := rejectMask OR 16#0004;
+    END_IF;
+
+    IF ABS(GVL_robot.DB_Plant_To_PLC.actual_vel_deg_s[i]) > GVL_robot.DB_Config.MaxVelDegPerSec[i] THEN
+        rejectMask := rejectMask OR 16#0008;
+    END_IF;
+
+    // Soft limits with tolerance from Config
+    IF (GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] < (GVL_robot.DB_Config.SoftLimMin[i] - GVL_robot.DB_Config.StepToleranceDeg)) AND
        (GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] <= GVL_robot.DB_Plant_To_PLC.actual_pos_deg[i]) THEN
         rejectMask := rejectMask OR 16#0002;
     END_IF;
-    IF (GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] > GVL_robot.DB_Config.SoftLimMax[i]) AND
+    IF (GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] > (GVL_robot.DB_Config.SoftLimMax[i] + GVL_robot.DB_Config.StepToleranceDeg)) AND
        (GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] >= GVL_robot.DB_Plant_To_PLC.actual_pos_deg[i]) THEN
         rejectMask := rejectMask OR 16#0002;
     END_IF;
     delta := ABS(GVL_robot.DB_ROS_Proposal.proposed_pos_deg[i] - GVL_robot.DB_Plant_To_PLC.actual_pos_deg[i]);
-    IF delta > (GVL_robot.DB_PLC_Feedback.max_step_deg[i] + 0.05) THEN
+    IF delta > (GVL_robot.DB_PLC_Feedback.max_step_deg[i] + GVL_robot.DB_Config.StepToleranceDeg) THEN
         rejectMask := rejectMask OR 16#0004;
     END_IF;
 END_FOR;
 
-// 9. إصدار القرار وتعبئة الحقول
+// 9. Decision
 IF (rejectMask = 0) AND GVL_robot.DB_ROS_Proposal.flags.2 THEN
     GVL_robot.DB_PLC_Feedback.decision := 1;
     GVL_robot.DB_PLC_Feedback.reject_reason := 0;
@@ -208,6 +335,7 @@ IF (rejectMask = 0) AND GVL_robot.DB_ROS_Proposal.flags.2 THEN
     IF state = 4 THEN
         state := 5;
     END_IF;
+    cntAccepted := cntAccepted + 1;
 ELSE
     GVL_robot.DB_PLC_Feedback.decision := 2;
     GVL_robot.DB_PLC_Feedback.reject_reason := rejectMask;
@@ -216,9 +344,10 @@ ELSE
             GVL_robot.DB_PLC_To_Plant.approved_pos_deg[i] := GVL_robot.DB_Plant_To_PLC.actual_pos_deg[i];
         END_FOR;
     END_IF;
+    cntRejected := cntRejected + 1;
 END_IF;
 
-// 10. منطق الشفط الصناعي الآمن (تحديث مباشر طالما لا يوجد طوارئ E-Stop)
+// 10. Suction (unchanged)
 IF state <> 7 THEN
     suctionLatched := GVL_robot.visu_BtnSuction OR (GVL_robot.mb_RxRegs[100] > 0);
 END_IF;
@@ -229,7 +358,7 @@ ELSE
     GVL_robot.mb_TxRegs[128] := 0;
 END_IF;
 
-// 11. تحديث الحقول المرجعية وحالات الأمان
+// 11. Feedback
 GVL_robot.DB_PLC_Feedback.version := 2;
 GVL_robot.DB_PLC_Feedback.session_id := lastSessionId;
 
@@ -250,6 +379,28 @@ GVL_robot.DB_PLC_To_Plant.plc_flags.0 := axisEnableLatched;
 GVL_robot.DB_PLC_To_Plant.plc_flags.1 := (state = 7);
 GVL_robot.DB_PLC_To_Plant.plc_state := WORD_TO_BYTE(INT_TO_WORD(state));
 
-// 12. تحديث النبض
+// 12. Heartbeat + publish counters
 GVL_robot.DB_PLC_Feedback.plc_heartbeat := GVL_robot.DB_PLC_Feedback.plc_heartbeat + 1;
 GVL_robot.DB_PLC_To_Plant.plc_heartbeat := GVL_robot.DB_PLC_Feedback.plc_heartbeat;
+
+GVL_robot.visu_CntCrcErrRos   := cntCrcErrRos;
+GVL_robot.visu_CntCrcErrPlant := cntCrcErrPlant;
+GVL_robot.visu_CntStaleFrames := cntStaleFrames;
+GVL_robot.visu_CntRejected    := cntRejected;
+GVL_robot.visu_CntAccepted    := cntAccepted;
+GVL_robot.visu_CntFaultEvents := cntFaultEvents;
+GVL_robot.visu_CntEstopEvents := cntEstopEvents;
+
+// (16) Config runtime tamper check — every 1000 scans (~10 s)
+IF NOT cfgCrcInit THEN
+    cfgCrcBaseline := FC_CalcCrc32(Length  := SIZEOF(ST_Config),
+                                   pBuffer := ADR(GVL_robot.DB_Config),
+                                   CrcTable := ADR(crcTable));
+    cfgCrcInit := TRUE;
+ELSIF (tick MOD 1000) = 0 THEN
+    IF FC_CalcCrc32(Length  := SIZEOF(ST_Config),
+                    pBuffer := ADR(GVL_robot.DB_Config),
+                    CrcTable := ADR(crcTable)) <> cfgCrcBaseline THEN
+        GVL_robot.visu_CfgTampered := TRUE;
+    END_IF;
+END_IF;
